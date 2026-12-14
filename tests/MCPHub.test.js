@@ -3,12 +3,7 @@ import { MCPHub } from "../src/MCPHub.js";
 import { ConfigManager } from "../src/utils/config.js";
 import { MCPConnection } from "../src/MCPConnection.js";
 import logger from "../src/utils/logger.js";
-import {
-  ServerError,
-  ConnectionError,
-  ConfigError,
-  wrapError,
-} from "../src/utils/errors.js";
+import { ServerError } from "../src/utils/errors.js";
 
 // Mock ConfigManager
 vi.mock("../src/utils/config.js", () => {
@@ -25,6 +20,7 @@ vi.mock("../src/utils/config.js", () => {
 // Mock MCPConnection
 vi.mock("../src/MCPConnection.js", () => {
   const MockConnection = vi.fn(() => ({
+    on: vi.fn(),
     connect: vi.fn(),
     disconnect: vi.fn(),
     getServerInfo: vi.fn(),
@@ -37,6 +33,7 @@ vi.mock("../src/MCPConnection.js", () => {
 // Mock logger
 vi.mock("../src/utils/logger.js", () => ({
   default: {
+    debug: vi.fn(),
     info: vi.fn(),
     error: vi.fn(),
   },
@@ -49,7 +46,7 @@ describe("MCPHub", () => {
   let connection;
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
 
     // Reset instance mocks
     mockConfig = {
@@ -66,14 +63,14 @@ describe("MCPHub", () => {
 
     // Setup MCPConnection mock
     connection = new MCPConnection();
-    MCPConnection.mockReturnValue(connection);
+    MCPConnection.mockReturnValueOnce(connection);
     connection.getServerInfo.mockReturnValue({
       name: "server1",
       status: "connected",
     });
 
     // Create new MCPHub instance
-    mcpHub = new MCPHub("config.json");
+    mcpHub = new MCPHub("config.json", { port: 37373 });
   });
 
   describe("Initialization", () => {
@@ -110,9 +107,15 @@ describe("MCPHub", () => {
           server3: { host: "localhost", port: 3002 },
         },
       };
-      await handler(newConfig);
-
-      expect(mcpHub.configManager.updateConfig).toHaveBeenCalledWith(newConfig);
+      const changes = { added: ["server3"], removed: ["server1"], modified: [] };
+      const updated = vi.fn();
+      mcpHub.on("importantConfigChangeHandled", updated);
+      await handler({ config: newConfig, changes });
+      expect(updated).toHaveBeenCalledWith(changes);
+      expect(mcpHub.connections.has("server1")).toBe(false);
+      expect(mcpHub.connections.has("server3")).toBe(true);
+      expect(mcpHub.getConnection("server3").connect).toHaveBeenCalledWith(newConfig.mcpServers.server3);
+      expect(configManager.updateConfig).not.toHaveBeenCalled();
     });
   });
 
@@ -122,20 +125,20 @@ describe("MCPHub", () => {
 
       expect(MCPConnection).toHaveBeenCalledWith(
         "server1",
-        mockConfig.mcpServers.server1
+        mockConfig.mcpServers.server1,
+        undefined,
+        "http://localhost:37373"
       );
-      expect(MCPConnection).not.toHaveBeenCalledWith(
-        "server2",
-        mockConfig.mcpServers.server2
-      );
+      expect(mcpHub.connections.has("server1")).toBe(true);
     });
 
-    it("should skip disabled servers", async () => {
+    it("retains disabled servers for later activation", async () => {
       await mcpHub.initialize();
-
-      expect(logger.info).toHaveBeenCalledWith("Skipping disabled server", {
-        server: "server2",
-      });
+      expect(MCPConnection).toHaveBeenCalledWith(
+        "server2", mockConfig.mcpServers.server2, undefined, "http://localhost:37373"
+      );
+      expect(mcpHub.getConnection("server2")).not.toBe(connection);
+      expect(logger.debug).toHaveBeenCalledWith("Skipping disabled MCP server 'server2'", { server: "server2" });
     });
 
     it("should handle server connection errors", async () => {
@@ -144,12 +147,7 @@ describe("MCPHub", () => {
 
       await expect(
         mcpHub.connectServer("server1", mockConfig.mcpServers.server1)
-      ).rejects.toThrow(
-        new ServerError(`Failed to connect server "server1"`, {
-          server: "server1",
-          error: error.message,
-        })
-      );
+      ).rejects.toBe(error);
     });
 
     it("should disconnect server", async () => {
@@ -157,7 +155,7 @@ describe("MCPHub", () => {
       await mcpHub.disconnectServer("server1");
 
       expect(connection.disconnect).toHaveBeenCalled();
-      expect(mcpHub.connections.has("server1")).toBe(false);
+      expect(mcpHub.getConnection("server1")).toBe(connection);
     });
 
     it("should handle disconnect errors", async () => {
@@ -169,24 +167,26 @@ describe("MCPHub", () => {
 
       expect(logger.error).toHaveBeenCalledWith(
         "SERVER_DISCONNECT_ERROR",
-        "Error disconnecting server",
+        "Error disconnecting server: Disconnect failed",
         {
           server: "server1",
           error: error.message,
         },
         false
       );
-      expect(mcpHub.connections.has("server1")).toBe(false);
+      expect(mcpHub.getConnection("server1")).toBe(connection);
     });
 
     it("should disconnect all servers", async () => {
       await mcpHub.connectServer("server1", mockConfig.mcpServers.server1);
       await mcpHub.connectServer("server3", { host: "localhost", port: 3002 });
+      const other = mcpHub.getConnection("server3");
 
       await mcpHub.disconnectAll();
 
       expect(mcpHub.connections.size).toBe(0);
-      expect(connection.disconnect).toHaveBeenCalledTimes(2);
+      expect(connection.disconnect).toHaveBeenCalledTimes(1);
+      expect(other.disconnect).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -197,9 +197,9 @@ describe("MCPHub", () => {
 
     it("should call tool on server", async () => {
       const args = { param: "value" };
-      await mcpHub.callTool("server1", "test-tool", args);
+      await mcpHub.callTool("server1", "test-tool", args, { timeout: 500 });
 
-      expect(connection.callTool).toHaveBeenCalledWith("test-tool", args);
+      expect(connection.callTool).toHaveBeenCalledWith("test-tool", args, { timeout: 500 });
     });
 
     it("should throw error when calling tool on non-existent server", async () => {
@@ -213,9 +213,9 @@ describe("MCPHub", () => {
     });
 
     it("should read resource from server", async () => {
-      await mcpHub.readResource("server1", "resource://test");
+      await mcpHub.readResource("server1", "resource://test", { timeout: 600 });
 
-      expect(connection.readResource).toHaveBeenCalledWith("resource://test");
+      expect(connection.readResource).toHaveBeenCalledWith("resource://test", { timeout: 600 });
     });
 
     it("should throw error when reading resource from non-existent server", async () => {

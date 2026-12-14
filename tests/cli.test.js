@@ -23,23 +23,21 @@ vi.mock("../src/utils/logger.js", () => ({
   },
 }));
 
-// Mock process.kill
-const mockKill = vi.fn();
 const mockExit = vi.fn();
-process.kill = mockKill;
+
 
 describe("CLI", () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
-    mockKill.mockReset();
     mockExit.mockReset();
 
     // Mock process.exit
-    process.exit = mockExit;
+    vi.spyOn(process, "exit").mockImplementation(mockExit);
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     process.argv = originalArgv;
   });
 
@@ -49,7 +47,9 @@ describe("CLI", () => {
 
     expect(server.startServer).toHaveBeenCalledWith({
       port: 3000,
-      config: "./config.json",
+      config: ["./config.json"],
+      autoShutdown: false,
+      shutdownDelay: 0,
       watch: false,
     });
   });
@@ -60,7 +60,9 @@ describe("CLI", () => {
 
     expect(server.startServer).toHaveBeenCalledWith({
       port: 3000,
-      config: "./config.json",
+      config: ["./config.json"],
+      autoShutdown: false,
+      shutdownDelay: 0,
       watch: true,
     });
   });
@@ -71,7 +73,9 @@ describe("CLI", () => {
 
     expect(server.startServer).toHaveBeenCalledWith({
       port: 3000,
-      config: "./config.json",
+      config: ["./config.json"],
+      autoShutdown: false,
+      shutdownDelay: 0,
       watch: false,
     });
   });
@@ -82,7 +86,9 @@ describe("CLI", () => {
 
     expect(server.startServer).toHaveBeenCalledWith({
       port: 3000,
-      config: "./config.json",
+      config: ["./config.json"],
+      autoShutdown: false,
+      shutdownDelay: 0,
       watch: false,
     });
   });
@@ -93,7 +99,9 @@ describe("CLI", () => {
 
     expect(server.startServer).toHaveBeenCalledWith({
       port: 3000,
-      config: "./config.json",
+      config: ["./config.json"],
+      autoShutdown: false,
+      shutdownDelay: 0,
       watch: true,
     });
   });
@@ -117,16 +125,25 @@ describe("CLI", () => {
     setArgv(["--port", "3000", "--config", "./config.json"]);
     await import("../src/utils/cli.js");
 
-    expect(mockKill).toHaveBeenCalledWith(process.pid, "SIGINT");
+    expect(mockExit).toHaveBeenCalledWith(1);
   });
 
-  it("should handle fatal errors", async () => {
-    const fatalError = new Error("Fatal error");
-    server.startServer.mockRejectedValueOnce(fatalError);
-
-    setArgv(["--port", "3000", "--config", "./config.json"]);
+  it("preserves config precedence and explicit shutdown settings", async () => {
+    setArgv(["-p", "3000", "-c", "global.json", "-c", "project.json", "--auto-shutdown", "--shutdown-delay", "500"]);
     await import("../src/utils/cli.js");
+    expect(server.startServer).toHaveBeenCalledWith({
+      port: 3000,
+      config: ["global.json", "project.json"],
+      watch: false,
+      autoShutdown: true,
+      shutdownDelay: 500,
+    });
+  });
 
-    expect(mockKill).toHaveBeenCalledWith(process.pid, "SIGINT");
+  it("exits on immediate startup exceptions", async () => {
+    server.startServer.mockImplementationOnce(() => { throw new Error("Fatal error"); });
+    setArgv(["-p", "3000", "-c", "config.json"]);
+    await import("../src/utils/cli.js");
+    expect(mockExit).toHaveBeenCalledWith(1);
   });
 });

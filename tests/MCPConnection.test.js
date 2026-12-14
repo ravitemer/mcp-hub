@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import logger from "../src/utils/logger.js";
 import { MCPConnection } from "../src/MCPConnection.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -15,10 +16,13 @@ vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
     connect: vi.fn(),
     close: vi.fn(),
     request: vi.fn(),
+    setNotificationHandler: vi.fn(),
+    getServerVersion: vi.fn(() => ({ name: "test-server", version: "1" })),
   })),
 }));
 
 vi.mock("@modelcontextprotocol/sdk/client/stdio.js", () => ({
+  getDefaultEnvironment: vi.fn(() => ({})),
   StdioClientTransport: vi.fn(() => ({
     close: vi.fn(),
     stderr: {
@@ -32,6 +36,7 @@ vi.mock("@modelcontextprotocol/sdk/client/stdio.js", () => ({
 // Mock logger
 vi.mock("../src/utils/logger.js", () => ({
   default: {
+    debug: vi.fn(),
     info: vi.fn(),
     error: vi.fn(),
     warn: vi.fn(),
@@ -45,28 +50,39 @@ describe("MCPConnection", () => {
   let mockConfig;
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     vi.useFakeTimers();
 
     mockConfig = {
       command: "test-server",
+      type: "stdio",
       args: ["--port", "3000"],
       env: { TEST_ENV: "value" },
     };
 
     // Setup client mock
     client = new Client();
-    Client.mockReturnValue(client);
+    Client.mockReturnValueOnce(client);
 
     // Setup transport mock
     transport = new StdioClientTransport();
-    StdioClientTransport.mockReturnValue(transport);
+    StdioClientTransport.mockReturnValueOnce(transport);
 
     // Create connection instance
     connection = new MCPConnection("test-server", mockConfig);
   });
 
+  afterEach(() => vi.useRealTimers());
+
   describe("Connection Lifecycle", () => {
+    it("does not open a transport for disabled servers", async () => {
+      const disabled = new MCPConnection("disabled", { ...mockConfig, disabled: true });
+      await disabled.connect();
+      expect(disabled.status).toBe("disabled");
+      expect(disabled.transport).toBeNull();
+      expect(client.connect).not.toHaveBeenCalled();
+    });
+
     it("should initialize in disconnected state", () => {
       expect(connection.status).toBe("disconnected");
       expect(connection.error).toBeNull();
@@ -102,7 +118,7 @@ describe("MCPConnection", () => {
       client.connect.mockRejectedValueOnce(error);
 
       await expect(connection.connect()).rejects.toThrow(
-        new ConnectionError("Failed to establish server connection", {
+        new ConnectionError('Failed to connect to "test-server" MCP server: Connection failed', {
           server: "test-server",
           error: error.message,
         })
@@ -115,17 +131,17 @@ describe("MCPConnection", () => {
       await connection.connect();
 
       const error = new Error("Transport error");
-      transport.onerror(error);
-
-      expect(connection.status).toBe("disconnected");
-      expect(connection.error).toBe(error.message);
+      client.onerror(error);
+      expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining(error.message));
+      expect(connection.status).toBe("connected");
     });
 
     it("should handle transport close", async () => {
+      const closed = vi.fn();
+      connection.on("connectionClosed", closed);
       await connection.connect();
-      transport.onclose();
-
-      expect(connection.status).toBe("disconnected");
+      client.onclose();
+      expect(closed).toHaveBeenCalledWith({ server: "test-server", type: "stdio" });
       expect(connection.startTime).toBeNull();
     });
 
@@ -138,14 +154,14 @@ describe("MCPConnection", () => {
       await connection.connect();
 
       stderrCallback(Buffer.from("Error output"));
-      expect(connection.error).toBe("Error output");
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("Error output"));
+      expect(connection.error).toBeNull();
     });
 
     it("should disconnect cleanly", async () => {
       await connection.connect();
       await connection.disconnect();
 
-      expect(client.close).toHaveBeenCalled();
       expect(transport.close).toHaveBeenCalled();
       expect(connection.status).toBe("disconnected");
       expect(connection.client).toBeNull();
@@ -171,6 +187,8 @@ describe("MCPConnection", () => {
     });
 
     it("should handle capability update errors", async () => {
+      await connection.connect();
+      connection.tools = [{ name: "stale" }];
       client.request.mockRejectedValue(new Error("Update failed"));
 
       await connection.updateCapabilities();
@@ -207,7 +225,8 @@ describe("MCPConnection", () => {
             arguments: { param: "value" },
           },
         },
-        expect.any(Object)
+        expect.any(Object),
+        undefined
       );
     });
 
@@ -273,7 +292,8 @@ describe("MCPConnection", () => {
           method: "resources/read",
           params: { uri: "test://resource" },
         },
-        expect.any(Object)
+        expect.any(Object),
+        undefined
       );
     });
 
@@ -283,16 +303,11 @@ describe("MCPConnection", () => {
       expect(result).toEqual({ content: "resource content" });
     });
 
-    it("should throw error for non-existent resource", async () => {
-      await expect(
-        connection.readResource("invalid://resource")
-      ).rejects.toThrow(
-        new ResourceError("Resource not found", {
-          server: "test-server",
-          uri: "invalid://resource",
-          availableResources: ["test://resource"],
-          availableTemplates: ["template://{param}"],
-        })
+    it("delegates unlisted URIs to the server and propagates rejection", async () => {
+      client.request.mockRejectedValueOnce(new Error("Resource not found"));
+      await expect(connection.readResource("invalid://resource")).rejects.toThrow(/Resource not found/);
+      expect(client.request).toHaveBeenCalledWith(
+        { method: "resources/read", params: { uri: "invalid://resource" } }, expect.any(Object), undefined
       );
     });
 
@@ -325,7 +340,7 @@ describe("MCPConnection", () => {
       await connection.connect();
     });
 
-    it("should report server info correctly", () => {
+    it("should report server info correctly", async () => {
       // Mock successful capability discovery
       client.request.mockImplementation(async ({ method }) => {
         switch (method) {
@@ -340,14 +355,17 @@ describe("MCPConnection", () => {
         }
       });
 
+      await connection.updateCapabilities();
       const info = connection.getServerInfo();
 
-      expect(info).toEqual({
+      expect(info).toMatchObject({
+        serverInfo: { name: "test-server", version: "1" },
+        transportType: "stdio",
         name: "test-server",
         status: "connected",
         error: null,
         capabilities: {
-          tools: [],
+          tools: [{ name: "test-tool" }],
           resources: [{ uri: "test://resource" }],
           resourceTemplates: [{ uriTemplate: "template://{param}" }],
         },
