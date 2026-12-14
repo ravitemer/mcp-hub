@@ -156,7 +156,7 @@ const CAPABILITY_TYPES = {
 export class MCPServerEndpoint {
   constructor(mcpHub) {
     this.mcpHub = mcpHub;
-    this.clients = new Map(); // sessionId -> { transport, server }
+    this.clients = new Map(); // sessionId -> { transport, server, cleanup }
     this.serversMap = new Map(); // sessionId -> server instance
 
     // Store registered capabilities by type
@@ -481,15 +481,11 @@ export class MCPServerEndpoint {
     // Create a new server instance for this connection
     const server = this.createServer();
 
-    // Store transport and server together
-    this.clients.set(sessionId, { transport, server });
-
-    let clientInfo
-
-
-    // Setup cleanup on close
+    let clientInfo;
+    // The SDK can synchronously call onclose again inside server.close().
+    // Only the first caller to remove the session owns its cleanup.
     const cleanup = async () => {
-      this.clients.delete(sessionId);
+      if (!this.clients.delete(sessionId)) return;
       try {
         await server.close();
       } catch (error) {
@@ -499,11 +495,17 @@ export class MCPServerEndpoint {
       }
     };
 
-    res.on("close", cleanup);
+    this.clients.set(sessionId, { transport, server, cleanup });
+    res.once("close", cleanup);
     transport.onclose = cleanup;
 
     // Connect MCP server to transport
-    await server.connect(transport);
+    try {
+      await server.connect(transport);
+    } catch (error) {
+      await cleanup();
+      throw error;
+    }
     server.oninitialized = () => {
       clientInfo = server.getClientVersion()
       if (clientInfo) {
@@ -563,16 +565,9 @@ export class MCPServerEndpoint {
    * Close all transports and cleanup
    */
   async close() {
-    // Close all servers (which will close their transports)
-    for (const [sessionId, { server }] of this.clients) {
-      try {
-        await server.close();
-      } catch (error) {
-        logger.debug(`Error closing server ${sessionId}: ${error.message}`);
-      }
+    for (const { cleanup } of this.clients.values()) {
+      await cleanup();
     }
-
-    this.clients.clear();
 
     // Clear all registered capabilities
     Object.values(this.registeredCapabilities).forEach(map => map.clear());
