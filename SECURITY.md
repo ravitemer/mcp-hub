@@ -1,44 +1,22 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Report a vulnerability privately
 
-Currently supported versions for security updates:
+[Open a private security report for mcp-hub](https://github.com/ravitemer/mcp-hub/security/advisories/new).
+You can also open the repository’s Security tab and choose **Report a vulnerability**.
+For a problem involving both projects, submit one report and mention both components.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.0.x   | :white_check_mark: |
+Keep sensitive details out of public issues, pull requests and discussions. Include the following information when available.
 
-## Reporting a Vulnerability
+- Affected release or commit, operating system, Node and Neovim versions
+- Expected behaviour, observed behaviour and potential impact
+- Minimal reproduction steps using synthetic data, with relevant settings and logs
+- Any proposed mitigation or disclosure deadline
 
-We take the security of MCP Hub seriously. If you believe you have found a security vulnerability, please report it to us as described below.
+Remove credentials, authorization URLs, personal paths and private server data before sharing.
+Use the private report for follow-up and coordination.
 
-**Please do NOT report security vulnerabilities through public GitHub issues.**
+## Versions and disclosure
 
-Instead, please report them via [email]() . You should receive a response within 48 hours. If for some reason you do not, please follow up via email to ensure we received your original message.
-
-Please include the following information in your report:
-
-- Type of issue (e.g. buffer overflow, SQL injection, cross-site scripting, etc.)
-- Full paths of source file(s) related to the manifestation of the issue
-- The location of the affected source code (tag/branch/commit or direct URL)
-- Any special configuration required to reproduce the issue
-- Step-by-step instructions to reproduce the issue
-- Proof-of-concept or exploit code (if possible)
-- Impact of the issue, including how an attacker might exploit it
-
-## Preferred Languages
-
-We prefer all communications to be in English.
-
-## Security Update Process
-
-1. The security team will acknowledge your email within 48 hours and provide a more detailed response within 72 hours indicating the next steps in handling your report.
-2. The security team will investigate each report and work with you to understand and validate the issue.
-3. The security team will determine the vulnerability's effects, criticality, and development effort required to fix it.
-4. Patches will be prepared for supported versions privately.
-5. The security team will notify users via our security mailing list that a security release is coming to give them time to prepare their systems for the update.
-6. New releases will be published, and the vulnerability will be publicly announced.
-
-## Comments on this Policy
-
-If you have suggestions on how this process could be improved, please submit a pull request.
+Please identify the exact version you tested, including whether you run a release or the main branch.
+The maintainer will assess affected versions, coordinate a fix privately and publish guidance when a fix or mitigation is available.
