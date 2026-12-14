@@ -158,6 +158,26 @@ describe("MCPConnection", () => {
       expect(connection.error).toBeNull();
     });
 
+    it("terminates a remote session before closing its transport", async () => {
+      const terminateSession = vi.fn();
+      connection.transport = { sessionId: "test", terminateSession, close: vi.fn() };
+      const { close } = connection.transport;
+      await connection.disconnect();
+      expect(terminateSession).toHaveBeenCalledOnce();
+      expect(terminateSession).toHaveBeenCalledBefore(close);
+      expect(connection.transport).toBeNull();
+    });
+
+    it("closes the transport even when session termination fails", async () => {
+      const terminateSession = vi.fn().mockRejectedValue(new Error("Offline"));
+      const close = vi.fn();
+      connection.transport = { sessionId: "test", terminateSession, close };
+      await connection.disconnect();
+      expect(terminateSession).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+      expect(connection.transport).toBeNull();
+    });
+
     it("should disconnect cleanly", async () => {
       await connection.connect();
       await connection.disconnect();

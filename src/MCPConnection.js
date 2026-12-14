@@ -584,10 +584,10 @@ export class MCPConnection extends EventEmitter {
 
     if (this.transport) {
       // First try to terminate the session gracefully
-      if (this.transport.sessionId) {
+      if (this.transport.sessionId && typeof this.transport.terminateSession === "function") {
         try {
           logger.debug(`'${this.name}': Terminating session before exit...`);
-          await transport.terminateSession();
+          await this.transport.terminateSession();
         }
         catch (error) {
           logger.debug(`'${this.name}': Error terminating session: ${error.message}`)
