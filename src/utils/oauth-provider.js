@@ -201,17 +201,34 @@ class StorageManager {
 const storage = new StorageManager();
 
 export default class MCPHubOAuthProvider {
-  constructor({ serverName, serverUrl, hubServerUrl }) {
+  constructor({ serverName, serverUrl, hubServerUrl, oauthConfig = null }) {
     this.serverName = serverName;
     this.serverUrl = serverUrl;
     this.hubServerUrl = hubServerUrl;
+    this.oauthConfig = oauthConfig && typeof oauthConfig === "object" ? oauthConfig : null;
     this.generatedAuthUrl = null;
+    if (typeof this.oauthConfig?.clientMetadataUrl === "string" && this.oauthConfig.clientMetadataUrl.length > 0) {
+      this.clientMetadataUrl = this.oauthConfig.clientMetadataUrl;
+    }
+  }
+
+  get hasStaticClient() {
+    return typeof this.oauthConfig?.clientId === "string" && this.oauthConfig.clientId.length > 0;
   }
 
   state() {
     const value = randomBytes(32).toString("hex");
     this.pendingState = { value, expires: Date.now() + 10 * 60 * 1000 };
     return value;
+  }
+
+  matchesState(value) {
+    const pending = this.pendingState;
+    if (!pending || typeof value !== "string") return false;
+    const expected = Buffer.from(pending.value);
+    const supplied = Buffer.from(value);
+    if (supplied.length !== expected.length) return false;
+    return timingSafeEqual(supplied, expected);
   }
 
   consumeState(value) {
@@ -227,23 +244,76 @@ export default class MCPHubOAuthProvider {
   }
 
   get redirectUrl() {
+    if (typeof this.oauthConfig?.redirectUri === "string" && this.oauthConfig.redirectUri.length > 0) {
+      return this.oauthConfig.redirectUri;
+    }
     const callbackURL = new URL("/api/oauth/callback", this.hubServerUrl);
     callbackURL.searchParams.append("server_name", this.serverName);
     return callbackURL.toString();
   }
 
+  needsCustomCallbackListener() {
+    const customUri = this.oauthConfig?.redirectUri;
+    if (typeof customUri !== "string" || customUri.length === 0) {
+      return false;
+    }
+    try {
+      const target = new URL(customUri);
+      if (target.protocol !== "http:") return false;
+      if (target.hostname !== "127.0.0.1" && target.hostname !== "localhost") return false;
+      const targetPort = Number(target.port);
+      if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) return false;
+      if (this.hubServerUrl) {
+        const hubPort = Number(new URL(this.hubServerUrl).port);
+        if (targetPort === hubPort) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  _configuredScope() {
+    const raw = this.oauthConfig?.scopes ?? this.oauthConfig?.scope;
+    if (Array.isArray(raw)) {
+      const joined = raw.map((s) => String(s).trim()).filter(Boolean).join(" ");
+      return joined || undefined;
+    }
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      return trimmed || undefined;
+    }
+    return undefined;
+  }
+
   get clientMetadata() {
+    const scope = this._configuredScope();
+    const tokenEndpointAuthMethod =
+      this.oauthConfig?.tokenEndpointAuthMethod ||
+      (this.oauthConfig?.clientSecret ? "client_secret_post" : "none");
     return {
       redirect_uris: [this.redirectUrl],
-      token_endpoint_auth_method: "none",
+      token_endpoint_auth_method: tokenEndpointAuthMethod,
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       client_name: "MCP Hub",
       client_uri: "https://github.com/ravitemer/mcp-hub",
+      ...(scope ? { scope } : {}),
     };
   }
 
   async clientInformation() {
+    if (this.hasStaticClient) {
+      logger.debug(`[${this.serverName}] Using configured static OAuth client credentials`);
+      const info = { client_id: this.oauthConfig.clientId };
+      if (this.oauthConfig.clientSecret) {
+        info.client_secret = this.oauthConfig.clientSecret;
+      }
+      if (this.oauthConfig.tokenEndpointAuthMethod) {
+        info.token_endpoint_auth_method = this.oauthConfig.tokenEndpointAuthMethod;
+      }
+      return info;
+    }
     await storage.ensureInitialized();
     await storage.refresh();
     const data = storage.get(this.serverUrl);
@@ -252,6 +322,10 @@ export default class MCPHubOAuthProvider {
   }
 
   async saveClientInformation(info) {
+    if (this.hasStaticClient) {
+      logger.debug(`[${this.serverName}] Skipping disk save for static OAuth client credentials`);
+      return;
+    }
     await storage.ensureInitialized();
     logger.debug(`[${this.serverName}] Saving client information`);
     return storage.update(this.serverUrl, { clientInfo: info });
@@ -267,6 +341,27 @@ export default class MCPHubOAuthProvider {
     await storage.ensureInitialized();
     logger.debug(`[${this.serverName}] Saving tokens`);
     return storage.update(this.serverUrl, { tokens });
+  }
+
+  async invalidateCredentials(scope = "all") {
+    logger.debug(`[${this.serverName}] Invalidating OAuth credentials (${scope})`);
+    if (scope === "verifier" || scope === "all") {
+      this.verifier = undefined;
+    }
+    if (scope === "discovery" || scope === "all") {
+      this.discoveryState = undefined;
+    }
+    const patch = {};
+    if (scope === "tokens" || scope === "all") {
+      patch.tokens = null;
+    }
+    if ((scope === "client" || scope === "all") && !this.hasStaticClient) {
+      patch.clientInfo = null;
+    }
+    if (Object.keys(patch).length > 0) {
+      await storage.ensureInitialized();
+      await storage.update(this.serverUrl, patch);
+    }
   }
 
   async redirectToAuthorization(authUrl) {

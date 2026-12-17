@@ -1,6 +1,6 @@
 import express from "express";
 import { localAccess } from "./utils/local-access.js";
-import { callbackParams, finishAuthorization } from "./utils/oauth-callback.js";
+import { callbackParams, findConnectionByState, finishAuthorization, oauthMessage } from "./utils/oauth-callback.js";
 import logger from "./utils/logger.js";
 import { MCPHub } from "./MCPHub.js";
 import { SSEManager, EventTypes, HubState, SubscriptionTypes } from "./utils/sse-manager.js";
@@ -460,22 +460,62 @@ registerRoute("GET", "/events", "Subscribe to server events", async (req, res) =
   }
 });
 
-// Register MCP SSE endpoint
+// Register MCP Streamable HTTP + legacy SSE endpoint
 app.get("/mcp", async (req, res) => {
   try {
     if (!mcpServerEndpoint) {
       throw new ServerError("MCP server endpoint not initialized");
     }
-    await mcpServerEndpoint.handleSSEConnection(req, res);
+    if (req.headers["mcp-session-id"]) {
+      await mcpServerEndpoint.handleStreamableHTTP(req, res);
+    } else {
+      await mcpServerEndpoint.handleSSEConnection(req, res);
+    }
   } catch (error) {
-    logger.warn(`Failed to setup MCP SSE connection: ${error.message}`)
+    logger.warn(`Failed to setup MCP connection: ${error.message}`);
     if (!res.headersSent) {
-      res.status(500).send('Error establishing MCP connection');
+      res.status(500).send("Error establishing MCP connection");
     }
   }
 });
 
-// Register MCP messages endpoint
+app.post("/mcp", async (req, res) => {
+  try {
+    if (!mcpServerEndpoint) {
+      throw new ServerError("MCP server endpoint not initialized");
+    }
+    await mcpServerEndpoint.handleStreamableHTTP(req, res);
+  } catch (error) {
+    logger.warn(`Failed to handle MCP Streamable HTTP request: ${error.message}`);
+    if (!res.headersSent) {
+      res.status(500).json({
+        jsonrpc: "2.0",
+        error: { code: -32603, message: "Internal server error" },
+        id: null,
+      });
+    }
+  }
+});
+
+app.delete("/mcp", async (req, res) => {
+  try {
+    if (!mcpServerEndpoint) {
+      throw new ServerError("MCP server endpoint not initialized");
+    }
+    await mcpServerEndpoint.handleStreamableHTTP(req, res);
+  } catch (error) {
+    logger.warn(`Failed to close MCP Streamable HTTP session: ${error.message}`);
+    if (!res.headersSent) {
+      res.status(500).json({
+        jsonrpc: "2.0",
+        error: { code: -32603, message: "Internal server error" },
+        id: null,
+      });
+    }
+  }
+});
+
+// Register legacy MCP SSE messages endpoint
 app.post("/messages", async (req, res) => {
   try {
     if (!mcpServerEndpoint) {
@@ -672,7 +712,8 @@ registerRoute(
   "/servers",
   "List all MCP servers and their status",
   (req, res) => {
-    const servers = serviceManager.mcpHub.getAllServerStatuses();
+    const includeDisabled = req.query?.includeDisabled !== "false";
+    const servers = serviceManager.mcpHub.getAllServerStatuses({ includeDisabled });
     res.json({
       servers,
       timestamp: new Date().toISOString(),
@@ -691,8 +732,8 @@ registerRoute(
       if (!server_name) {
         throw new ValidationError("Missing server name", { field: "server_name" });
       }
-      const status = serviceManager.mcpHub.getServerStatus(server_name
-      );
+      const includeDisabled = req.query?.includeDisabled !== "false";
+      const status = serviceManager.mcpHub.getServerStatus(server_name, { includeDisabled });
       res.json({
         server: status,
         timestamp: new Date().toISOString(),
@@ -914,6 +955,9 @@ registerRoute(
           server: server_name,
         });
       }
+      if (connection.authProvider?.needsCustomCallbackListener?.()) {
+        await connection.ensureCustomCallbackListener(async (callbackUrl) => (await completeOAuth(callbackUrl)).result);
+      }
       const result = await connection.authorize();
       res.json(result);
     } catch (error) {
@@ -927,40 +971,39 @@ registerRoute(
 
 async function completeOAuth(url, manual = false) {
   const params = callbackParams(url);
+  const resolvedServerName =
+    params?.server_name || findConnectionByState(serviceManager?.mcpHub, params?.state)?.name;
   try {
     const result = await finishAuthorization(serviceManager.mcpHub, params, manual ? url : undefined);
-    if (result !== "invalid") {
+    if (result !== "invalid" && resolvedServerName) {
       serviceManager.broadcastSubscriptionEvent(SubscriptionTypes.SERVERS_UPDATED, {
-        changes: { modified: [params.server_name] },
+        changes: { modified: [resolvedServerName] },
       });
     }
-    return result;
+    return { result, serverName: resolvedServerName || null };
   } catch {
     logger.warn("OAuth authorization did not complete");
-    return "failed";
+    return { result: "failed", serverName: resolvedServerName || null };
   }
-}
-
-function oauthMessage(result) {
-  if (result === "ok") return "Authorization successful.";
-  if (result === "expired") return "Authorization expired. Try again from MCPHub.";
-  if (result === "cancelled") return "Authorization cancelled. Try again from MCPHub.";
-  return "Authorization failed. Start authorization again from MCPHub.";
 }
 
 registerRoute("POST", "/oauth/manual_callback", "Handle manual authorization", async (req, res) => {
   let url;
   try { url = new URL(req.body?.url); } catch { return res.sendStatus(400); }
-  const result = await completeOAuth(url, true);
+  const { result, serverName } = await completeOAuth(url, true);
   // A deliberate cancellation has been processed. Keep it out of the editor's HTTP error log.
   if (result === "cancelled") return res.json({ status: result, message: oauthMessage(result) });
   if (result !== "ok") return res.status(400).json({ error: oauthMessage(result) });
-  res.json({ status: "ok", message: oauthMessage(result), server_name: url.searchParams.get("server_name"),
-    timestamp: new Date().toISOString() });
+  res.json({
+    status: "ok",
+    message: oauthMessage(result),
+    server_name: serverName,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 registerRoute("GET", "/oauth/callback", "Handle OAuth callback", async (req, res) => {
-  const result = await completeOAuth(new URL(req.originalUrl, "http://localhost"));
+  const { result } = await completeOAuth(new URL(req.originalUrl, "http://localhost"));
   res.status(result === "ok" ? 200 : 400).type("text/plain").send(oauthMessage(result)
     + (result === "ok" ? " You may close this window." : ""));
 });

@@ -9,7 +9,11 @@ import { ConfigError, wrapError } from "./errors.js";
 import deepEqual from "fast-deep-equal";
 export class ConfigManager extends EventEmitter {
   // Key fields to compare for server config changes
-  #KEY_FIELDS = ['command', 'args', 'env', 'disabled', 'url', 'headers', 'dev', 'name', 'cwd', 'config_source'];
+  #KEY_FIELDS = [
+    'command', 'args', 'env', 'disabled', 'url', 'headers', 'oauth',
+    'disabled_tools', 'enabled_tools',
+    'dev', 'name', 'cwd', 'config_source',
+  ];
   #previousConfig = null;
   #watcher = null;
 
@@ -90,7 +94,15 @@ export class ConfigManager extends EventEmitter {
           if (!Object.hasOwn(oldServers[name], field) || !Object.hasOwn(newConfig, field)) {
             return true;
           }
-          if (field === 'args' || field === 'env' || field === 'headers' || field === 'dev') {
+          if (
+            field === 'args' ||
+            field === 'env' ||
+            field === 'headers' ||
+            field === 'oauth' ||
+            field === 'disabled_tools' ||
+            field === 'enabled_tools' ||
+            field === 'dev'
+          ) {
             return !deepEqual(oldServers[name][field], newConfig[field]);
           }
           return oldServers[name][field] !== newConfig[field];
@@ -239,6 +251,18 @@ export class ConfigManager extends EventEmitter {
           );
         }
 
+        // Validate optional tool filter lists (shared across stdio and remote servers)
+        for (const listField of ["disabled_tools", "enabled_tools"]) {
+          if (server[listField] !== undefined) {
+            if (!Array.isArray(server[listField]) || server[listField].some((item) => typeof item !== "string")) {
+              throw new ConfigError(`Server '${name}' ${listField} must be an array of strings`, {
+                server: name,
+                field: listField,
+              });
+            }
+          }
+        }
+
         // Validate based on detected type
         if (hasStdioFields) {
           // STDIO validation
@@ -303,6 +327,75 @@ export class ConfigManager extends EventEmitter {
                 server: name,
               }
             );
+          }
+          if (server.oauth !== undefined) {
+            if (!server.oauth || typeof server.oauth !== "object" || Array.isArray(server.oauth)) {
+              throw new ConfigError(`Server '${name}' has invalid oauth config`, { server: name });
+            }
+            const { clientId, clientSecret, scopes, scope, redirectUri, clientMetadataUrl, tokenEndpointAuthMethod } = server.oauth;
+            if (clientId !== undefined && (typeof clientId !== "string" || clientId.trim() === "")) {
+              throw new ConfigError(`Server '${name}' oauth.clientId must be a non-empty string`, { server: name });
+            }
+            if (clientSecret !== undefined && typeof clientSecret !== "string") {
+              throw new ConfigError(`Server '${name}' oauth.clientSecret must be a string`, { server: name });
+            }
+            if (
+              scopes !== undefined &&
+              typeof scopes !== "string" &&
+              (!Array.isArray(scopes) || scopes.some((s) => typeof s !== "string"))
+            ) {
+              throw new ConfigError(`Server '${name}' oauth.scopes must be a string or array of strings`, { server: name });
+            }
+            if (scope !== undefined && typeof scope !== "string") {
+              throw new ConfigError(`Server '${name}' oauth.scope must be a string`, { server: name });
+            }
+            if (redirectUri !== undefined) {
+              if (typeof redirectUri !== "string" || redirectUri.trim() === "") {
+                throw new ConfigError(`Server '${name}' oauth.redirectUri must be a non-empty string`, { server: name });
+              }
+              if (!redirectUri.includes("${")) {
+                let parsed;
+                try {
+                  parsed = new URL(redirectUri);
+                } catch (error) {
+                  throw new ConfigError(`Server '${name}' has invalid oauth.redirectUri`, {
+                    server: name,
+                    error: error.message,
+                  });
+                }
+                if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+                  throw new ConfigError(`Server '${name}' oauth.redirectUri must use http: or https:`, { server: name });
+                }
+              }
+            }
+            if (clientMetadataUrl !== undefined) {
+              if (typeof clientMetadataUrl !== "string" || clientMetadataUrl.trim() === "") {
+                throw new ConfigError(`Server '${name}' oauth.clientMetadataUrl must be a non-empty string`, { server: name });
+              }
+              if (!clientMetadataUrl.includes("${")) {
+                let parsed;
+                try {
+                  parsed = new URL(clientMetadataUrl);
+                } catch (error) {
+                  throw new ConfigError(`Server '${name}' has invalid oauth.clientMetadataUrl`, {
+                    server: name,
+                    error: error.message,
+                  });
+                }
+                if (parsed.protocol !== "https:" || parsed.pathname === "/") {
+                  throw new ConfigError(
+                    `Server '${name}' oauth.clientMetadataUrl must be an HTTPS URL with a non-root pathname`,
+                    { server: name }
+                  );
+                }
+              }
+            }
+            if (
+              tokenEndpointAuthMethod !== undefined &&
+              !["none", "client_secret_basic", "client_secret_post", "private_key_jwt"].includes(tokenEndpointAuthMethod)
+            ) {
+              throw new ConfigError(`Server '${name}' has invalid oauth.tokenEndpointAuthMethod`, { server: name });
+            }
           }
           server.type = "sse"; // Add type for internal use
         } else {

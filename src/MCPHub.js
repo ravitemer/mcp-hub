@@ -203,10 +203,22 @@ export class MCPHub extends EventEmitter {
           logger.info(`Removed server '${name}'`);
         });
 
+        const FILTER_ONLY_FIELDS = new Set(["disabled_tools", "enabled_tools"]);
         const modifiedPromises = changes.modified.map(async (name) => {
           const serverConfig = newConfig.mcpServers[name];
           const connection = this.connections.get(name);
-          if (Boolean(serverConfig.disabled) !== Boolean(connection?.disabled)) {
+          const modifiedFields = changes.details?.[name]?.modifiedFields || [];
+          const isFilterOnlyChange =
+            connection &&
+            modifiedFields.length > 0 &&
+            modifiedFields.every((field) => FILTER_ONLY_FIELDS.has(field));
+
+          if (isFilterOnlyChange) {
+            // Update tool filters in-place without restarting the server process
+            connection.config = serverConfig;
+            this.emit("toolsChanged", { server: name, tools: connection.tools });
+            logger.info(`Updated tool filters for server '${name}'`);
+          } else if (Boolean(serverConfig.disabled) !== Boolean(connection?.disabled)) {
             if (serverConfig.disabled) {
               await this.stopServer(name, true);
               logger.info(`Server '${name}' disabled`);
@@ -344,17 +356,17 @@ export class MCPHub extends EventEmitter {
     this.connections.clear();
   }
 
-  getServerStatus(name) {
+  getServerStatus(name, options) {
     const connection = this.connections.get(name);
     if (!connection) {
       throw new ServerError("Server not found", { server: name });
     }
-    return connection.getServerInfo();
+    return connection.getServerInfo(options);
   }
 
-  getAllServerStatuses() {
+  getAllServerStatuses(options) {
     return Array.from(this.connections.values()).map((connection) =>
-      connection.getServerInfo()
+      connection.getServerInfo(options)
     );
   }
 

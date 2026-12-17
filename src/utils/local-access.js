@@ -80,7 +80,8 @@ export function localAccess(port) {
         return res.sendStatus(403);
       }
       if (req.method === "GET" && req.path === "/api/oauth/callback") return next();
-      const isMcp = (req.method === "GET" && req.path === "/mcp") ||
+      const isMcp =
+        (req.path === "/mcp" && (req.method === "GET" || req.method === "POST" || req.method === "DELETE")) ||
         (req.method === "POST" && req.path === "/messages");
       if (!isMcp && !req.path.startsWith("/api/")) return res.sendStatus(401);
       const expected = isMcp ? client : management;

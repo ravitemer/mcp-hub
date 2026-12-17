@@ -7,6 +7,7 @@ import { getLogDirectory } from "./xdg-paths.js";
  */
 
 const SENSITIVE_KEY = /^(authorization|headers|cookie|set-cookie|apikey|x-api-key)$|(?:^|[_-])(token|secret|password|passwd|api[_-]?key|code[_-]?verifier|private[_-]?key|credential)s?$/i;
+const SENSITIVE_CAMEL_KEY = /(?<=[a-z])(Token|Secret|Password|Passwd|ApiKey|CodeVerifier|PrivateKey|Credential)s?$/;
 
 export function redactString(input) {
   if (typeof input !== "string") return input;
@@ -37,7 +38,7 @@ export function redactValue(value, depth = 0, ancestors = new Set()) {
     }
     const clean = {};
     for (const [key, val] of Object.entries(value)) {
-      if (SENSITIVE_KEY.test(key)) {
+      if (SENSITIVE_KEY.test(key) || SENSITIVE_CAMEL_KEY.test(key)) {
         clean[key] = "[REDACTED]";
       } else {
         clean[key] = redactValue(val, depth + 1, ancestors);

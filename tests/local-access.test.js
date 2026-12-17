@@ -32,21 +32,24 @@ function status(headers, path = "/api/health", method = "GET") {
 }
 
 describe("local access", () => {
-  it("limits the client credential to the two transport routes", () => {
+  it("limits the client credential to the MCP transport routes", () => {
     const path = clientHeaderPath(32123);
     const authorization = readBearer(path);
     if (process.getuid) expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(authorization).not.toBe(credential);
-    for (const [route, method] of [["/mcp", "GET"], ["/messages", "POST"]]) {
+    for (const [route, method] of [["/mcp", "GET"], ["/mcp", "POST"], ["/mcp", "DELETE"], ["/messages", "POST"]]) {
       expect(status({ authorization }, route, method)).toBe(200);
       expect(status({ authorization: credential }, route, method)).toBe(401);
     }
+    expect(status({ authorization }, "/mcp", "PUT")).toBe(401);
     expect(status({ authorization })).toBe(401);
     expect(status({ authorization }, "/api/hard-restart", "POST")).toBe(401);
     expect(status({ authorization: credential }, "/mcp/")).toBe(401);
     access.revoke();
     expect(existsSync(path)).toBe(false);
     expect(status({ authorization }, "/mcp")).toBe(401);
+    expect(status({ authorization }, "/mcp", "POST")).toBe(401);
+    expect(status({ authorization }, "/mcp", "DELETE")).toBe(401);
   });
 
   it("keeps gateway settings separate from local client and editor headers", () => {

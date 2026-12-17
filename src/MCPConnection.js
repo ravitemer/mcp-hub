@@ -7,6 +7,7 @@ import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import MCPHubOAuthProvider from "./utils/oauth-provider.js";
+import { startCustomCallbackListener } from "./utils/oauth-callback.js";
 import {
   ListToolsResultSchema,
   ListResourcesResultSchema,
@@ -32,6 +33,7 @@ import {
 } from "./utils/errors.js";
 import { DevWatcher } from "./utils/dev-watcher.js";
 import { envResolver } from "./utils/env-resolver.js";
+import { isToolAllowed, filterTools } from "./utils/tool-filter.js";
 
 const ConnectionStatus = {
   CONNECTED: "connected",
@@ -54,6 +56,7 @@ export class MCPConnection extends EventEmitter {
     this.authProvider = null;
     this.authCallback = null;
     this.authCode = null;
+    this._customCallbackListener = null;
 
     // Dev watcher for file changes (stdio servers only)
     this.devWatcher = null;
@@ -177,7 +180,7 @@ export class MCPConnection extends EventEmitter {
 
       // Resolve config once for all transport types
       const resolvedConfig = await envResolver.resolveConfig(this.config, [
-        'env', 'args', 'command', 'url', 'headers', 'cwd'
+        'env', 'args', 'command', 'url', 'headers', 'cwd', 'oauth'
       ]);
 
       try {
@@ -195,39 +198,77 @@ export class MCPConnection extends EventEmitter {
           } catch (urlError) {
             throw new Error(`Invalid resolved URL for server '${this.name}': ${urlError.message}`);
           }
-          //First try the new http transport with fallback to deprecated sse transport
+          if (resolvedConfig.oauth?.redirectUri) {
+            let parsedRedirect;
+            try {
+              parsedRedirect = new URL(resolvedConfig.oauth.redirectUri);
+            } catch (redirectErr) {
+              throw new Error(`Invalid resolved oauth.redirectUri for server '${this.name}': ${redirectErr.message}`);
+            }
+            if (parsedRedirect.protocol !== "http:" && parsedRedirect.protocol !== "https:") {
+              throw new Error(`Invalid resolved oauth.redirectUri protocol for server '${this.name}'`);
+            }
+          }
+          if (resolvedConfig.oauth?.clientMetadataUrl) {
+            let parsedMeta;
+            try {
+              parsedMeta = new URL(resolvedConfig.oauth.clientMetadataUrl);
+            } catch (metaErr) {
+              throw new Error(`Invalid resolved oauth.clientMetadataUrl for server '${this.name}': ${metaErr.message}`);
+            }
+            if (parsedMeta.protocol !== "https:" || parsedMeta.pathname === "/") {
+              throw new Error(
+                `Resolved oauth.clientMetadataUrl for server '${this.name}' must be an HTTPS URL with a non-root pathname`
+              );
+            }
+          }
+          // First try Streamable HTTP transport, falling back to legacy SSE only for transport incompatibility
           try {
-            this.authProvider = this._createOAuthProvider(resolvedConfig.url)
-            this.transport = await this._createStreambleHTTPTransport(this.authProvider, resolvedConfig)
+            this.authProvider = this._createOAuthProvider(resolvedConfig.url, resolvedConfig.oauth);
+            this.transport = await this._createStreambleHTTPTransport(this.authProvider, resolvedConfig);
             this.client = this._createClient();
             await this.client.connect(this.transport, {
               timeout: CLIENT_CONNECT_TIMEOUT
             });
           } catch (httpError) {
+            // 401 / UnauthorizedError -> initiate OAuth flow
+            if (this._isAuthError(httpError)) {
+              logger.debug(`'${this.name}' streamable-http transport needs authorization: ${httpError.message}`);
+              return this._handleUnauthorizedConnection();
+            }
+            // Do not mask OAuth/DCR/403 errors by falling back to legacy SSE (which fails with 405)
+            if (this._isOAuthOrRegistrationError(httpError)) {
+              logger.debug(`'${this.name}' OAuth/registration error on streamable-http (skipping SSE fallback): ${httpError.message}`);
+              throw this._formatConnectionError(httpError);
+            }
             try {
-              //catches 401 error from http transport
-              if (this._isAuthError(httpError)) {
-                logger.debug(`'${this.name}' streamable-http transport needs authorization: ${httpError.message}`);
-                return this._handleUnauthorizedConnection()
-              } else {
-                logger.debug(`'${this.name}' streamable-http error: ${httpError.message}. Falling back to SSE transport`);
-                this.authProvider = this._createOAuthProvider(resolvedConfig.url)
-                this.transport = await this._createSSETransport(this.authProvider, resolvedConfig);
-                this.client = this._createClient();
-                await this.client.connect(this.transport, {
-                  timeout: CLIENT_CONNECT_TIMEOUT
-                });
-              }
+              logger.debug(`'${this.name}' streamable-http error: ${httpError.message}. Falling back to SSE transport`);
+              this.authProvider = this._createOAuthProvider(resolvedConfig.url, resolvedConfig.oauth);
+              this.transport = await this._createSSETransport(this.authProvider, resolvedConfig);
+              this.client = this._createClient();
+              await this.client.connect(this.transport, {
+                timeout: CLIENT_CONNECT_TIMEOUT
+              });
             } catch (sseError) {
-
-              //catches 401 error from sse transport
               if (this._isAuthError(sseError)) {
                 logger.debug(`'${this.name}' SSE transport needs authorization: ${sseError.message}`);
-                return this._handleUnauthorizedConnection()
-              } else {
-                logger.debug(`'${this.name}' failed to start connection with http and sse transports: ${sseError.message}`);
-                throw sseError
+                return this._handleUnauthorizedConnection();
               }
+              if (this._isOAuthOrRegistrationError(sseError)) {
+                throw this._formatConnectionError(sseError);
+              }
+              // If legacy SSE returns 404/405 while the original Streamable HTTP error was something else
+              // (e.g. HTML response, 500, timeout), surface the original Streamable HTTP error instead of masking it.
+              const sseCode = sseError?.code;
+              const httpCode = httpError?.code;
+              const isSseUnsupported =
+                sseCode === 405 ||
+                sseCode === 404 ||
+                /\((?:405|404)\)/.test(sseError?.message || "");
+              const isHttpUnsupported = httpCode === 405 || httpCode === 404;
+              const rootError = isSseUnsupported && !isHttpUnsupported ? httpError : sseError;
+              logger.debug(`'${this.name}' failed to start connection with http and sse transports: ${rootError.message}`);
+              throw this._formatConnectionError(rootError);
             }
           }
         }
@@ -344,15 +385,35 @@ export class MCPConnection extends EventEmitter {
     if (!this.client) {
       return;
     }
-    // Helper function to safely request capabilities
-    const safeRequest = async (method, schema) => {
-      try {
-        const response = await this.client.request({ method }, schema);
-        return response;
-      } catch {
-        // logger.debug( `Server '${this.name}' does not support capability '${method}'`);
-        return null;
+    const MAX_CAPABILITY_PAGES = 64;
+    // Helper function to safely fetch all pages of a capability list (MCP nextCursor pagination)
+    const fetchAllPages = async (method, schema, key) => {
+      const items = [];
+      const seenCursors = new Set();
+      let cursor;
+
+      for (let page = 0; page < MAX_CAPABILITY_PAGES; page++) {
+        try {
+          const requestPayload = cursor !== undefined ? { method, params: { cursor } } : { method };
+          const response = await this.client.request(requestPayload, schema);
+          if (!response || !Array.isArray(response[key])) {
+            break;
+          }
+          items.push(...response[key]);
+          const nextCursor = response.nextCursor;
+          if (!nextCursor || seenCursors.has(nextCursor)) {
+            break;
+          }
+          seenCursors.add(nextCursor);
+          cursor = nextCursor;
+        } catch (err) {
+          if (page > 0) {
+            logger.debug(`'${this.name}': Pagination stopped for '${method}' on page ${page + 1}: ${err.message}`);
+          }
+          break;
+        }
       }
+      return items;
     };
     const map = {
       tools: {
@@ -376,10 +437,9 @@ export class MCPConnection extends EventEmitter {
     try {
       const typesToFetch = capabilitiesToUpdate || Object.keys(map);
       const fetchPromises = typesToFetch.map(async (type) => {
-        this[type] = (await safeRequest(map[type].method, map[type].schema))?.[type] || [];
+        this[type] = await fetchAllPages(map[type].method, map[type].schema, type);
       });
       await Promise.all(fetchPromises);
-      //TODO: handle pagination
     } catch (error) {
       // Only log as warning since missing capabilities are expected in some cases
       logger.warn(`Error updating capabilities for server '${this.name}'`, {
@@ -387,6 +447,10 @@ export class MCPConnection extends EventEmitter {
         error: error.message,
       });
     }
+  }
+
+  isToolEnabled(toolName) {
+    return isToolAllowed(toolName, this.config);
   }
 
   async raw_request(...args) {
@@ -492,7 +556,14 @@ export class MCPConnection extends EventEmitter {
       throw new ToolError("Tool not found", {
         server: this.name,
         tool: toolName,
-        availableTools: this.tools.map((t) => t.name),
+        availableTools: this.tools.filter((t) => this.isToolEnabled(t.name)).map((t) => t.name),
+      });
+    }
+
+    if (!this.isToolEnabled(toolName)) {
+      throw new ToolError(`Tool '${toolName}' is disabled by server configuration`, {
+        server: this.name,
+        tool: toolName,
       });
     }
 
@@ -620,6 +691,9 @@ export class MCPConnection extends EventEmitter {
         await this.devWatcher.stop();
       }
 
+      // Close any active custom loopback OAuth callback listener
+      await this.stopCustomCallbackListener();
+
       if (transport) {
         // First try to terminate the session gracefully (with bounded timeout)
         if (transport.sessionId && typeof transport.terminateSession === "function") {
@@ -650,12 +724,38 @@ export class MCPConnection extends EventEmitter {
   }
 
   // Create OAuth provider with proper metadata and storage
-  _createOAuthProvider(serverUrl = this.config.url) {
+  _createOAuthProvider(serverUrl = this.config.url, oauthConfig = this.config.oauth) {
     return new MCPHubOAuthProvider({
       serverName: this.name,
       serverUrl: serverUrl || this.config.url,
-      hubServerUrl: this.hubServerUrl
-    })
+      hubServerUrl: this.hubServerUrl,
+      oauthConfig,
+    });
+  }
+
+  async stopCustomCallbackListener() {
+    if (!this._customCallbackListener) return;
+    const listener = this._customCallbackListener;
+    this._customCallbackListener = null;
+    try {
+      await listener.close();
+    } catch (err) {
+      logger.debug(`'${this.name}': Error closing custom OAuth callback listener: ${err.message}`);
+    }
+  }
+
+  async ensureCustomCallbackListener(onCallback) {
+    if (!this.authProvider?.needsCustomCallbackListener?.()) {
+      return null;
+    }
+    await this.stopCustomCallbackListener();
+    this._customCallbackListener = await startCustomCallbackListener({
+      redirectUrl: this.authProvider.redirectUrl,
+      serverName: this.name,
+      onCallback,
+    });
+    logger.debug(`'${this.name}': Listening for OAuth callback on 127.0.0.1:${this._customCallbackListener.port}`);
+    return this._customCallbackListener;
   }
 
   async authorize() {
@@ -689,13 +789,15 @@ export class MCPConnection extends EventEmitter {
 
   async handleAuthCallback(code) {
     logger.debug(`Handling OAuth callback for server '${this.name}'`);
+    await this.stopCustomCallbackListener();
     await this.transport.finishAuth(code);
     logger.debug(`Successful code exchange for '${this.name}': Authorized, connecting with new tokens`);
     await this.connect();
     if (this.status !== ConnectionStatus.CONNECTED) throw new Error("Authorization incomplete");
   }
 
-  getServerInfo() {
+  getServerInfo({ includeDisabled = true } = {}) {
+    const tools = includeDisabled ? this.tools : filterTools(this.tools, this.config);
     return {
       name: this.name, // Original mcpId
       displayName: this.displayName, // Friendly name from marketplace
@@ -704,7 +806,7 @@ export class MCPConnection extends EventEmitter {
       status: this.status,
       error: this.error,
       capabilities: {
-        tools: this.tools,
+        tools,
         resources: this.resources,
         resourceTemplates: this.resourceTemplates,
         prompts: this.prompts,
@@ -803,7 +905,40 @@ export class MCPConnection extends EventEmitter {
   }
 
   _isAuthError(error) {
-    return error.code === 401 || error instanceof UnauthorizedError
+    return error?.code === 401 || error instanceof UnauthorizedError;
+  }
+
+  _isOAuthOrRegistrationError(error) {
+    if (!error) return false;
+    if (error.code === 403) return true;
+    const name = String(error.name || "");
+    if (
+      /OAuth|InvalidClient|InvalidGrant|UnauthorizedClient|InvalidScope|InvalidRedirect|Registration/i.test(name)
+    ) {
+      return true;
+    }
+    const msg = String(error.message || "");
+    return /dynamic client registration|incompatible auth server|invalid_client|invalid_grant|invalid_scope|invalid_redirect_uri|client_id_metadata|authorization server metadata|oauth/i.test(
+      msg
+    );
+  }
+
+  _formatConnectionError(error) {
+    const msg = String(error?.message || error || "Unknown connection error");
+    if (/Unexpected token '<'|not valid JSON|<!DOCTYPE|<html/i.test(msg)) {
+      return new Error(
+        `Server returned an HTML page instead of JSON/MCP data (${msg}). Check the server URL, custom headers/auth, or SSO/VPN requirements.`
+      );
+    }
+    if (
+      /dynamic client registration|incompatible auth server/i.test(msg) &&
+      !this.config?.oauth?.clientId
+    ) {
+      return new Error(
+        `${msg}. If this server requires a pre-registered OAuth app, configure "oauth": { "clientId": "...", "redirectUri": "..." } in servers.json.`
+      );
+    }
+    return error instanceof Error ? error : new Error(msg);
   }
 
   _handleUnauthorizedConnection() {

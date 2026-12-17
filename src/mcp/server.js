@@ -29,8 +29,10 @@
  * - "search" tool from github server becomes "github__search"
  */
 
+import { randomUUID } from "node:crypto";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
@@ -44,9 +46,11 @@ import {
   GetPromptRequestSchema,
   McpError,
   ErrorCode,
+  isInitializeRequest,
 } from "@modelcontextprotocol/sdk/types.js";
 import { HubState } from "../utils/sse-manager.js";
 import logger from "../utils/logger.js";
+import { isToolAllowed } from "../utils/tool-filter.js";
 
 // Unique server name to identify our internal MCP endpoint
 const HUB_INTERNAL_SERVER_NAME = "mcp-hub-internal-endpoint";
@@ -447,6 +451,14 @@ export class MCPServerEndpoint {
     // Register each capability with namespaced name
     for (const cap of capabilities) {
       const originalValue = cap[capType.uidField];
+      if (capabilityId === "tools") {
+        const enabled = typeof connection.isToolEnabled === "function"
+          ? connection.isToolEnabled(originalValue)
+          : isToolAllowed(originalValue, connection.config);
+        if (!enabled) {
+          continue;
+        }
+      }
       const uniqueName = serverId + DELIMITER + originalValue;
 
       // Create capability with namespaced unique identifier
@@ -512,7 +524,7 @@ export class MCPServerEndpoint {
       }
     };
 
-    this.clients.set(sessionId, { transport, server, cleanup });
+    this.clients.set(sessionId, { type: "sse", transport, server, cleanup });
     res.once("close", cleanup);
     transport.onclose = cleanup;
 
@@ -530,6 +542,94 @@ export class MCPServerEndpoint {
       await cleanup();
       throw error;
     }
+  }
+
+  /**
+   * Handle Streamable HTTP requests (POST /mcp, GET /mcp with Mcp-Session-Id, DELETE /mcp)
+   */
+  async handleStreamableHTTP(req, res) {
+    const rawSessionId = req.headers?.["mcp-session-id"];
+    const sessionId = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId;
+
+    const sendJsonRpcError = (status, code, message) => {
+      if (!res.headersSent) {
+        res.status(status).json({
+          jsonrpc: "2.0",
+          error: { code, message },
+          id: null,
+        });
+      }
+    };
+
+    // Existing Streamable HTTP session
+    if (sessionId) {
+      const entry = this.clients.get(sessionId);
+      if (!entry || entry.type !== "streamable-http") {
+        logger.warn(`Streamable HTTP request for unknown session: ${sessionId}`);
+        return sendJsonRpcError(404, -32001, `Session not found: ${sessionId}`);
+      }
+      await entry.transport.handleRequest(req, res, req.body);
+      return;
+    }
+
+    // New Streamable HTTP session (POST initialize without session ID)
+    if (req.method === "POST" && isInitializeRequest(req.body)) {
+      const server = this.createServer();
+      let registeredSessionId = null;
+      let cleaned = false;
+      let clientInfo;
+
+      const cleanup = async () => {
+        if (cleaned) return;
+        cleaned = true;
+        const hadSession = registeredSessionId ? this.clients.delete(registeredSessionId) : false;
+        try {
+          await server.close();
+        } catch (error) {
+          logger.warn(`Error closing server connected to ${clientInfo?.name ?? "Unknown"}: ${error.message}`);
+        } finally {
+          if (hadSession || clientInfo) {
+            logger.info(`'${clientInfo?.name ?? "Unknown"}' client disconnected from MCP HUB`);
+          }
+        }
+      };
+
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (id) => {
+          registeredSessionId = id;
+          this.clients.set(id, { type: "streamable-http", transport, server, cleanup });
+        },
+        onsessionclosed: (id) => {
+          this.clients.delete(id);
+        },
+      });
+
+      transport.onclose = () => {
+        void cleanup();
+      };
+
+      server.oninitialized = () => {
+        clientInfo = server.getClientVersion();
+        if (clientInfo) {
+          logger.info(`'${clientInfo.name}' client connected to MCP HUB (streamable-http)`);
+        }
+      };
+
+      try {
+        await server.connect(transport);
+        await transport.handleRequest(req, res, req.body);
+        if (!registeredSessionId) {
+          await cleanup();
+        }
+      } catch (error) {
+        await cleanup();
+        throw error;
+      }
+      return;
+    }
+
+    return sendJsonRpcError(400, -32000, "Bad Request: No valid session ID provided");
   }
 
   /**
@@ -554,7 +654,7 @@ export class MCPServerEndpoint {
     }
 
     const transportInfo = this.clients.get(sessionId);
-    if (transportInfo) {
+    if (transportInfo && transportInfo.type === "sse") {
       await transportInfo.transport.handlePostMessage(req, res, req.body);
     } else {
       logger.warn(`MCP message for unknown session: ${sessionId}`);
@@ -588,7 +688,7 @@ export class MCPServerEndpoint {
     }
     this._hubListeners = [];
 
-    for (const { cleanup } of this.clients.values()) {
+    for (const { cleanup } of [...this.clients.values()]) {
       await cleanup();
     }
 

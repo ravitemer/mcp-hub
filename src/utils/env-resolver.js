@@ -69,7 +69,7 @@ export class EnvResolver {
    * @param {Array} fieldsToResolve - Fields that should be resolved ['env', 'args', 'headers', 'url', 'command']
    * @returns {Object} - Resolved configuration
    */
-  async resolveConfig(config, fieldsToResolve = ['env', 'args', 'headers', 'url', 'command', 'cwd']) {
+  async resolveConfig(config, fieldsToResolve = ['env', 'args', 'headers', 'url', 'command', 'cwd', 'oauth']) {
     const resolved = JSON.parse(JSON.stringify(config)); // Deep clone
 
     // Build null-prototype context with correct priority: predefinedVars → process.env → globalEnv
@@ -138,6 +138,24 @@ export class EnvResolver {
       for (const [key, value] of Object.entries(fieldValue)) {
         if (typeof value === 'string') {
           resolved[key] = await this._resolveStringWithPlaceholders(value, context);
+        } else {
+          resolved[key] = value;
+        }
+      }
+      return resolved;
+    }
+
+    if (fieldType === 'oauth' && fieldValue && typeof fieldValue === 'object' && !Array.isArray(fieldValue)) {
+      const resolved = {};
+      for (const [key, value] of Object.entries(fieldValue)) {
+        if (typeof value === 'string') {
+          resolved[key] = await this._resolveStringWithPlaceholders(value, context);
+        } else if (Array.isArray(value)) {
+          const items = [];
+          for (const item of value) {
+            items.push(typeof item === 'string' ? await this._resolveStringWithPlaceholders(item, context) : item);
+          }
+          resolved[key] = items;
         } else {
           resolved[key] = value;
         }
