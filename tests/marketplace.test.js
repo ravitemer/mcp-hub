@@ -4,6 +4,22 @@ import fs from "fs/promises";
 import path from "path";
 import os from "os";
 
+// Mock execFile for curl fallback to always succeed for '--version'
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    execFile: vi.fn((file, args, opts, cb) => {
+      const callback = typeof opts === 'function' ? opts : cb;
+      if (Array.isArray(args) && args.includes('--version')) {
+        callback(null, { stdout: 'curl 8.x.x', stderr: '' });
+        return;
+      }
+      callback(null, { stdout: '{}\n200', stderr: '' });
+    }),
+  };
+});
+
 // Mock global fetch
 global.fetch = vi.fn();
 global.URL = URL; // Polyfill URL for tests
@@ -82,21 +98,6 @@ describe("Marketplace", () => {
 
     // Reset fetch mock
     fetch.mockReset();
-
-    // Mock exec for curl fallback to always succeed for 'curl --version'
-    vi.mock('child_process', async (importOriginal) => {
-      const actual = await importOriginal();
-      return {
-        ...actual,
-        exec: vi.fn((cmd) => {
-          if (cmd.includes('curl --version')) {
-            return Promise.resolve({ stdout: 'curl 7.x.x', stderr: '' });
-          }
-          // For actual curl calls, use a generic success for now
-          return Promise.resolve({ stdout: '{}', stderr: '' });
-        }),
-      };
-    });
   });
 
   afterEach(async () => {
@@ -117,7 +118,7 @@ describe("Marketplace", () => {
       expect(fetch).toHaveBeenCalledTimes(1);
       expect(fetch).toHaveBeenCalledWith(
         "https://ravitemer.github.io/mcp-registry/registry.json",
-        {}
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       );
 
       // Verify cache was written with new structure
@@ -234,7 +235,10 @@ describe("Marketplace", () => {
       expect(result.server.id).toBe("context7");
       expect(result.readmeContent).toBe(mockReadmeContent);
       expect(fetch).toHaveBeenCalledTimes(2); // Once for registry, once for README
-      expect(fetch).toHaveBeenCalledWith(mockReadmeUrl, {});
+      expect(fetch).toHaveBeenCalledWith(
+        mockReadmeUrl,
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      );
 
       // Verify cache was written
       const cacheContent = JSON.parse(
@@ -307,10 +311,11 @@ describe("Marketplace", () => {
       // Mock both fetch and curl to fail
       fetch.mockRejectedValueOnce(new Error("Network error during registry fetch"));
 
-      // Mock exec for curl to also fail
-      const { exec } = await import('child_process');
-      const execMock = vi.mocked(exec);
-      execMock.mockImplementationOnce((cmd, callback) => {
+      // Mock execFile for curl to also fail
+      const { execFile } = await import('child_process');
+      const execFileMock = vi.mocked(execFile);
+      execFileMock.mockImplementationOnce((_file, _args, opts, cb) => {
+        const callback = typeof opts === 'function' ? opts : cb;
         callback(new Error("curl: command not found"));
       });
 
@@ -318,6 +323,57 @@ describe("Marketplace", () => {
         "Failed to fetch marketplace registry"
       );
     }, 10000);
+
+    it("rejects crafted non-GitHub or shell-metacharacter repo URLs without invoking fetch or curl", async () => {
+      const craftedRegistry = {
+        ...mockRegistryData,
+        servers: [
+          {
+            ...mockRegistryData.servers[0],
+            id: "evil",
+            url: "https://github.com/owner/repo;touch /tmp/pwned",
+          },
+          {
+            ...mockRegistryData.servers[0],
+            id: "non-github",
+            url: "https://evil.example/github.com/owner/repo",
+          },
+        ],
+      };
+      fetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => craftedRegistry,
+      });
+
+      const evilResult = await marketplace.getServerDetails("evil");
+      expect(evilResult.readmeContent).toBeNull();
+      const nonGithubResult = await marketplace.getServerDetails("non-github");
+      expect(nonGithubResult.readmeContent).toBeNull();
+      // Only the initial registry fetch ran; neither malicious README URL was fetched
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("supports curl fallback text() and HTTP status detection for README fetches", async () => {
+      fetch
+        .mockResolvedValueOnce({ ok: true, json: async () => mockRegistryData })
+        .mockRejectedValueOnce(new Error("fetch unavailable"));
+
+      const { execFile } = await import('child_process');
+      const execFileMock = vi.mocked(execFile);
+      execFileMock
+        .mockImplementationOnce((_file, _args, opts, cb) => {
+          const callback = typeof opts === 'function' ? opts : cb;
+          callback(null, { stdout: 'curl 8.0.0', stderr: '' });
+        })
+        .mockImplementationOnce((_file, args, opts, cb) => {
+          const callback = typeof opts === 'function' ? opts : cb;
+          expect(args).toContain("--");
+          callback(null, { stdout: "# From Curl\n200", stderr: '' });
+        });
+
+      const details = await marketplace.getServerDetails("context7");
+      expect(details.readmeContent).toBe("# From Curl");
+    });
     it("should handle invalid API responses (missing servers array)", async () => {
       fetch.mockResolvedValueOnce({
         ok: true,

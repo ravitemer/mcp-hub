@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "fs/promises";
 import chokidar from "chokidar";
 import { EventEmitter } from "events";
@@ -43,6 +44,7 @@ export class ConfigManager extends EventEmitter {
 
   constructor(configPathOrObject) {
     super();
+    this.workspaceDigest = process.env.MCP_HUB_WORKSPACE_SHA256;
     this.configPaths = null;
     this.config = null;
     this.watcher = null;
@@ -82,10 +84,10 @@ export class ConfigManager extends EventEmitter {
       } else {
         // Check each key field for changes
         const modifiedFields = this.#KEY_FIELDS.filter(field => {
-          if (!oldServers[name].hasOwnProperty(field) && !newConfig.hasOwnProperty(field)) {
+          if (!Object.hasOwn(oldServers[name], field) && !Object.hasOwn(newConfig, field)) {
             return false;
           }
-          if (!oldServers[name].hasOwnProperty(field) || !newConfig.hasOwnProperty(field)) {
+          if (!Object.hasOwn(oldServers[name], field) || !Object.hasOwn(newConfig, field)) {
             return true;
           }
           if (field === 'args' || field === 'env' || field === 'headers' || field === 'dev') {
@@ -141,10 +143,27 @@ export class ConfigManager extends EventEmitter {
       // Load and merge all config files
       let mergedConfig = { mcpServers: {} };
 
-      for (const configPath of this.configPaths) {
+      if (this.workspaceDigest && this.configPaths.length !== 2) {
+        throw new ConfigError("Expected one reviewed workspace configuration");
+      }
+      for (const [index, configPath] of this.configPaths.entries()) {
         try {
-          const content = await fs.readFile(configPath, "utf-8");
+          let content;
+          if (index === 1 && this.workspaceDigest) {
+            const rawBytes = await fs.readFile(configPath);
+            if (createHash("sha256").update(rawBytes).digest("hex") !== this.workspaceDigest) {
+              throw new ConfigError("Workspace configuration changed. Review it again in Neovim.");
+            }
+            content = rawBytes.toString("utf-8");
+          } else {
+            content = await fs.readFile(configPath, "utf-8");
+          }
           const rawConfig = JSON5.parse(content);
+          if (!rawConfig || typeof rawConfig !== "object" || Array.isArray(rawConfig)) {
+            throw new ConfigError(`Invalid config format in ${configPath}: root must be an object`, {
+              configPath,
+            });
+          }
 
           // Log format for debugging
           if (this.#isVSCodeFormat(rawConfig)) {
@@ -154,16 +173,31 @@ export class ConfigManager extends EventEmitter {
           // Convert VS Code format if needed
           const config = this.#normalizeServersKey(rawConfig);
 
-          if (typeof config.mcpServers !== "object") {
+          // Accept legacy empty array [] written by older Neovim vim.json.encode({})
+          if (Array.isArray(config.mcpServers) && config.mcpServers.length === 0) {
+            config.mcpServers = {};
+          }
+
+          if (!config.mcpServers || typeof config.mcpServers !== "object" || Array.isArray(config.mcpServers)) {
             throw new ConfigError(`Invalid config format in ${configPath}: 'mcpServers' must be an object`, {
               configPath,
-              rawConfig
             });
           }
 
-
           // Add config_source to each server config before merging
           Object.entries(config.mcpServers).forEach(([serverName, serverConfig]) => {
+            if (serverName === "__proto__" || serverName === "constructor" || serverName === "prototype") {
+              throw new ConfigError(`Invalid server name '${serverName}' in ${configPath}`, {
+                configPath,
+                server: serverName,
+              });
+            }
+            if (!serverConfig || typeof serverConfig !== "object" || Array.isArray(serverConfig)) {
+              throw new ConfigError(`Server '${serverName}' configuration must be an object`, {
+                configPath,
+                server: serverName,
+              });
+            }
             mergedConfig.mcpServers[serverName] = {
               ...serverConfig,
               config_source: configPath // Track which file this server came from
@@ -172,7 +206,7 @@ export class ConfigManager extends EventEmitter {
 
           // For other top-level properties, later config files override earlier ones
           Object.keys(config).forEach(key => {
-            if (key !== 'mcpServers') {
+            if (key !== 'mcpServers' && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
               mergedConfig[key] = config[key];
             }
           });
@@ -201,7 +235,6 @@ export class ConfigManager extends EventEmitter {
             `Server '${name}' cannot mix stdio and sse fields`,
             {
               server: name,
-              config: server,
             }
           );
         }
@@ -212,39 +245,62 @@ export class ConfigManager extends EventEmitter {
           if (!server.command) {
             throw new ConfigError(`Server '${name}' missing command value`, {
               server: name,
-              config: server,
             });
           }
           if (!Array.isArray(server.args)) {
             server.args = []; // Default to empty array if not provided
           }
-          if (server.env && typeof server.env !== "object") {
+          // Normalize legacy empty array [] (written by older Neovim vim.json.encode({}))
+          if (Array.isArray(server.env) && server.env.length === 0) {
+            server.env = {};
+          }
+          if (server.env && (typeof server.env !== "object" || Array.isArray(server.env))) {
             throw new ConfigError(
               `Server '${name}' has invalid environment config`,
               {
                 server: name,
-                env: server.env,
               }
             );
           }
           server.type = "stdio"; // Add type for internal use
         } else if (hasSseFields) {
           // SSE validation
-          try {
-            new URL(server.url); // Validate URL format
-          } catch (error) {
+          if (typeof server.url !== "string" || server.url.trim() === "") {
             throw new ConfigError(`Server '${name}' has invalid url`, {
               server: name,
-              url: server.url,
-              error: error.message,
             });
           }
-          if (server.headers && typeof server.headers !== "object") {
+          // Defer URL parsing when the URL contains ${...} placeholders that will
+          // be resolved at connection time via envResolver.resolveConfig().
+          if (!server.url.includes("${")) {
+            try {
+              new URL(server.url); // Validate URL format
+            } catch (error) {
+              throw new ConfigError(`Server '${name}' has invalid url`, {
+                server: name,
+                error: error.message,
+              });
+            }
+          }
+          if (Array.isArray(server.env) && server.env.length === 0) {
+            server.env = {};
+          }
+          if (server.env && (typeof server.env !== "object" || Array.isArray(server.env))) {
+            throw new ConfigError(
+              `Server '${name}' has invalid environment config`,
+              {
+                server: name,
+              }
+            );
+          }
+          if (Array.isArray(server.headers) && server.headers.length === 0) {
+            server.headers = {};
+          }
+          if (server.headers && (typeof server.headers !== "object" || Array.isArray(server.headers))) {
             throw new ConfigError(
               `Server '${name}' has invalid headers config`,
               {
                 server: name,
-                headers: server.headers,
               }
             );
           }
@@ -254,7 +310,6 @@ export class ConfigManager extends EventEmitter {
             `Server '${name}' must include either command (for stdio) or url (for sse)`,
             {
               server: name,
-              config: server,
             }
           );
         }
@@ -266,7 +321,6 @@ export class ConfigManager extends EventEmitter {
               `Server '${name}' dev field is only supported for stdio servers`,
               {
                 server: name,
-                config: server,
               }
             );
           }
@@ -322,8 +376,8 @@ export class ConfigManager extends EventEmitter {
         ignoreInitial: true      // Don't trigger on initial file load
       });
 
-      // Handle file changes
-      this.#watcher.on('change', async (changedPath) => {
+      // Handle file changes (including atomic-rename add/unlink events)
+      const handleFileEvent = async (changedPath) => {
         try {
           logger.debug(`Config file change detected at ${changedPath}`);
 
@@ -357,7 +411,11 @@ export class ConfigManager extends EventEmitter {
             false
           );
         }
-      });
+      };
+
+      this.#watcher.on('change', handleFileEvent);
+      this.#watcher.on('add', handleFileEvent);
+      this.#watcher.on('unlink', handleFileEvent);
 
       // Handle watcher errors
       this.#watcher.on('error', (error) => {
@@ -385,9 +443,10 @@ export class ConfigManager extends EventEmitter {
    */
   stopWatching() {
     if (this.#watcher) {
-      this.#watcher.close();
+      const closePromise = this.#watcher.close();
       this.#watcher = null;
-      logger.info(`Stopped watching config file at ${this.configPaths.join(", ")}`);
+      logger.debug(`Stopped watching config file at ${this.configPaths.join(", ")}`);
+      return closePromise;
     }
   }
   getConfig() {

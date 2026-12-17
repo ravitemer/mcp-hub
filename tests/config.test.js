@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { ConfigManager } from "../src/utils/config.js";
+import { ConfigError } from "../src/utils/errors.js";
 import fs from "fs/promises";
 import chokidar from "chokidar";
 import { EventEmitter } from "events";
@@ -419,6 +420,123 @@ describe("ConfigManager", () => {
     it("should do nothing if no watcher exists", () => {
       configManager = new ConfigManager("/path/to/config.json");
       configManager.stopWatching();
+    });
+  });
+
+  describe("security & multi-config validation", () => {
+    it("strips raw serverConfig and secret headers from thrown ConfigError data", async () => {
+      const secretToken = "Bearer super_secret_header_value_999";
+      const invalidSecretConfig = {
+        mcpServers: {
+          bad: {
+            command: "node",
+            url: "https://example.invalid/mcp",
+            headers: { Authorization: secretToken },
+          },
+        },
+      };
+      vi.spyOn(fs, "readFile").mockResolvedValue(JSON.stringify(invalidSecretConfig));
+      configManager = new ConfigManager("/path/to/secret-config.json");
+
+      let caught;
+      try {
+        await configManager.loadConfig();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ConfigError);
+      const serialized = JSON.stringify({ message: caught.message, data: caught.data });
+      expect(serialized).not.toContain(secretToken);
+      expect(caught.data?.serverConfig).toBeUndefined();
+      expect(caught.data?.headers).toBeUndefined();
+    });
+
+    it("merges global and project configs with project precedence and supports VS Code servers key", async () => {
+      const globalCfg = {
+        mcpServers: {
+          shared: { command: "global-cmd", args: ["--global"] },
+          globalOnly: { command: "keep-global" },
+        },
+      };
+      const projectCfg = {
+        servers: {
+          shared: { command: "project-cmd", args: ["--project"] },
+          projectOnly: { url: "https://project.invalid/mcp" },
+        },
+      };
+      vi.spyOn(fs, "readFile").mockImplementation(async (p) => {
+        if (p === "/cfg/global.json") return JSON.stringify(globalCfg);
+        if (p === "/cfg/project.json") return JSON.stringify(projectCfg);
+        throw new Error(`Unexpected path: ${p}`);
+      });
+
+      configManager = new ConfigManager(["/cfg/global.json", "/cfg/project.json"]);
+      await configManager.loadConfig();
+      const merged = configManager.getConfig().mcpServers;
+
+      expect(merged.globalOnly.command).toBe("keep-global");
+      expect(merged.globalOnly.config_source).toBe("/cfg/global.json");
+      expect(merged.shared.command).toBe("project-cmd");
+      expect(merged.shared.config_source).toBe("/cfg/project.json");
+      expect(merged.projectOnly.url).toBe("https://project.invalid/mcp");
+      expect(merged.projectOnly.config_source).toBe("/cfg/project.json");
+    });
+
+    it("rejects mismatched MCP_HUB_WORKSPACE_SHA256 on initial project config load", async () => {
+      vi.stubEnv("MCP_HUB_WORKSPACE_SHA256", "0".repeat(64));
+      vi.spyOn(fs, "readFile").mockImplementation(async (p) => {
+        if (p === "/cfg/global.json") return '{"mcpServers":{}}';
+        if (p === "/cfg/project.json") return '{"mcpServers":{"p":{"command":"echo"}}}';
+        throw new Error(`Unexpected path: ${p}`);
+      });
+      try {
+        configManager = new ConfigManager(["/cfg/global.json", "/cfg/project.json"]);
+        await expect(configManager.loadConfig()).rejects.toThrow(/changed|review/i);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("accepts remote server URLs containing ${...} placeholders (#134)", async () => {
+      const placeholderCfg = {
+        servers: {
+          cmdUrl: {
+            url: "${cmd: echo https://internal.example/mcp}",
+          },
+          envUrl: {
+            env: {
+              REMOTE_HOST: "api.internal.example",
+            },
+            url: "${REMOTE_URL}",
+          },
+          partialUrl: {
+            url: "https://${PRIVATE_DOMAIN}/mcp",
+          },
+        },
+      };
+      vi.spyOn(fs, "readFile").mockResolvedValue(JSON.stringify(placeholderCfg));
+
+      configManager = new ConfigManager("/path/to/config.json");
+      await configManager.loadConfig();
+
+      expect(configManager.getServerConfig("cmdUrl").type).toBe("sse");
+      expect(configManager.getServerConfig("envUrl").type).toBe("sse");
+      expect(configManager.getServerConfig("partialUrl").type).toBe("sse");
+    });
+
+    it("still rejects static invalid URLs and invalid env on remote servers", async () => {
+      vi.spyOn(fs, "readFile").mockResolvedValueOnce(
+        JSON.stringify({ mcpServers: { bad: { url: "not-a-valid-url" } } })
+      );
+      configManager = new ConfigManager("/path/to/config.json");
+      await expect(configManager.loadConfig()).rejects.toThrow("Server 'bad' has invalid url");
+
+      vi.spyOn(fs, "readFile").mockResolvedValueOnce(
+        JSON.stringify({ mcpServers: { badEnv: { url: "https://example.com/mcp", env: "oops" } } })
+      );
+      await expect(configManager.loadConfig()).rejects.toThrow(
+        "Server 'badEnv' has invalid environment config"
+      );
     });
   });
 });

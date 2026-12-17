@@ -1,13 +1,15 @@
 import express from "express";
+import { localAccess } from "./utils/local-access.js";
+import { callbackParams, finishAuthorization } from "./utils/oauth-callback.js";
 import logger from "./utils/logger.js";
 import { MCPHub } from "./MCPHub.js";
 import { SSEManager, EventTypes, HubState, SubscriptionTypes } from "./utils/sse-manager.js";
 import {
   router,
   registerRoute,
-  generateStartupMessage,
 } from "./utils/router.js";
 import {
+  MCPHubError,
   ValidationError,
   ServerError,
   isMCPHubError,
@@ -21,8 +23,86 @@ const SERVER_ID = "mcp-hub";
 
 // Create Express app
 const app = express();
-app.use(express.json());
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  if (!serviceManager) return res.sendStatus(503);
+  serviceManager.access.check(req, res, next);
+});
+app.use(express.json({ limit: "4mb" }));
+
+// Startup readiness guard so pre-initialization calls receive 503 instead of 500 TypeErrors
+router.use((req, res, next) => {
+  if (
+    req.path === "/health" ||
+    req.path === "/events" ||
+    req.path === "/oauth/callback" ||
+    req.path === "/oauth/manual_callback"
+  ) {
+    return next();
+  }
+  if (req.path.startsWith("/marketplace")) {
+    if (!marketplace) {
+      return res.status(503).json({
+        error: "Marketplace is still initializing",
+        code: "HUB_STARTING",
+        data: {},
+        timestamp: new Date().toISOString(),
+      });
+    }
+    return next();
+  }
+  if (req.path === "/workspaces") {
+    if (!serviceManager?.workspaceCache) {
+      return res.status(503).json({
+        error: "MCP Hub is still starting",
+        code: "HUB_STARTING",
+        data: {},
+        timestamp: new Date().toISOString(),
+      });
+    }
+    return next();
+  }
+  if (!serviceManager?.mcpHub) {
+    return res.status(503).json({
+      error: "MCP Hub is still starting",
+      code: "HUB_STARTING",
+      data: {},
+      timestamp: new Date().toISOString(),
+    });
+  }
+  return next();
+});
+
 app.use("/api", router);
+
+function sanitizeRequestOptions(options) {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    return undefined;
+  }
+  const safe = {};
+  if (typeof options.timeout === "number" && Number.isFinite(options.timeout) && options.timeout > 0) {
+    safe.timeout = options.timeout;
+  }
+  if (typeof options.maxTotalTimeout === "number" && Number.isFinite(options.maxTotalTimeout) && options.maxTotalTimeout > 0) {
+    safe.maxTotalTimeout = options.maxTotalTimeout;
+  }
+  if (typeof options.resetTimeoutOnProgress === "boolean") {
+    safe.resetTimeoutOnProgress = options.resetTimeoutOnProgress;
+  }
+  return Object.keys(safe).length > 0 ? safe : undefined;
+}
+
+function sanitizeErrorData(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return {};
+  }
+  const clean = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (k === "originalError" || k === "stack") continue;
+    clean[k] = v;
+  }
+  return clean;
+}
 
 // Helper to determine HTTP status code from error type
 function getStatusCode(error) {
@@ -43,6 +123,7 @@ class ServiceManager {
   constructor(options = {}) {
     this.config = options.config;
     this.port = options.port;
+    this.access = localAccess(this.port);
     this.autoShutdown = options.autoShutdown;
     this.shutdownDelay = options.shutdownDelay;
     this.watch = options.watch;
@@ -55,6 +136,7 @@ class ServiceManager {
       port: this.port
     });
     this.state = 'starting';
+    this.shutdownPromise = null;
     // Connect logger to SSE manager
     logger.setSseManager(this.sseManager);
   }
@@ -99,9 +181,10 @@ class ServiceManager {
   }
 
   async initializeMCPHub() {
-    // Initialize workspace cache first
-    logger.info("Initializing workspace cache");
+    // Initialize workspace cache first and clear stale entries from prior crashes
+    logger.debug("Initializing workspace cache");
     await this.workspaceCache.initialize();
+    await this.workspaceCache.cleanupStaleEntries();
     await this.workspaceCache.register(this.port, this.config);
     await this.workspaceCache.startWatching();
 
@@ -111,13 +194,13 @@ class ServiceManager {
     });
 
     // Initialize marketplace second
-    logger.info("Initializing marketplace catalog");
+    logger.debug("Initializing marketplace catalog");
     marketplace = getMarketplace();
     await marketplace.initialize();
-    logger.info(`Marketplace initialized with ${marketplace.cache.registry?.servers?.length || 0}`);
+    logger.debug(`Marketplace initialized with ${marketplace.cache.registry?.servers?.length || 0} servers`);
 
     // Then initialize MCP Hub
-    logger.info("Initializing MCP Hub");
+    logger.debug("Initializing MCP Hub");
     this.mcpHub = new MCPHub(this.config, {
       watch: this.watch,
       port: this.port,
@@ -157,11 +240,16 @@ class ServiceManager {
     this.mcpHub.on("devServerRestarted", (data) => {
       this.broadcastSubscriptionEvent(SubscriptionTypes.SERVERS_UPDATED, data);
     });
+    this.mcpHub.on("connectionClosed", (data) => {
+      this.broadcastSubscriptionEvent(SubscriptionTypes.SERVERS_UPDATED, {
+        changes: { modified: data?.server ? [data.server] : [] },
+      });
+    });
 
     // Initialize MCP server endpoint
     try {
       mcpServerEndpoint = new MCPServerEndpoint(this.mcpHub);
-      logger.info(`Hub endpoint ready: Use \`${mcpServerEndpoint.getEndpointUrl()}\` endpoint with any other MCP clients`);
+      logger.debug("MCP clients can connect with mcp-hub --stdio --port " + this.port);
     } catch (error) {
       logger.error("MCP_ENDPOINT_INIT_ERROR", "Failed to initialize MCP server endpoint", {
         error: error.message
@@ -184,19 +272,26 @@ class ServiceManager {
 
   async startServer() {
     return new Promise((resolve, reject) => {
-      logger.info(`Starting HTTP server on port ${this.port}`, {
+      logger.debug(`Starting HTTP server on port ${this.port}`, {
         port: this.port,
       });
 
       //INFO: this doesn't throw EADDRINUSE in express@v5 but is thrown inside on("error")
-      this.server = app.listen(this.port, () => {
-        logger.info("HTTP_SERVER_STARTED");
+      this.server = app.listen(this.port, "127.0.0.1", () => {
+        try { this.access.publish(); } catch (error) {
+          this.server.close();
+          return reject(error);
+        }
+        logger.info(`MCP Hub listening on 127.0.0.1:${this.port}`, { port: this.port });
         resolve();
       });
 
       this.server.on("error", (error) => {
         this.setState(HubState.ERROR, { message: error.message, code: error.code })
-        logger.info(`HTTP_SERVER_START_ERROR: ${error.code}: ${error.message}`);
+        logger.warn(`HTTP server failed to start on port ${this.port}: ${error.code || error.message}`, {
+          port: this.port,
+          code: error.code,
+        });
         reject(
           wrapError(error, "HTTP_SERVER_ERROR", {
             port: this.port,
@@ -209,15 +304,16 @@ class ServiceManager {
   async stopServer() {
     return new Promise((resolve, reject) => {
       if (!this.server) {
-        logger.warn(
+        logger.debug(
           "HTTP server is already stopped and cannot be stopped again"
         );
         resolve();
         return;
       }
 
-      logger.info("Stopping HTTP server and closing all connections");
-      this.server.close((error) => {
+      logger.debug("Stopping HTTP server and closing all connections");
+      const serverToClose = this.server;
+      serverToClose.close((error) => {
         if (error) {
           logger.error(
             "SERVER_STOP_ERROR",
@@ -232,23 +328,24 @@ class ServiceManager {
           return;
         }
 
-        logger.info("HTTP server has been successfully stopped");
+        logger.debug("HTTP server stopped");
         this.server = null;
         resolve();
       });
+      serverToClose.closeIdleConnections?.();
     });
   }
 
   async stopMCPHub() {
     if (!this.mcpHub) {
-      logger.warn("MCP Hub is already stopped and cannot be stopped again");
+      logger.debug("MCP Hub is already stopped and cannot be stopped again");
       return;
     }
 
-    logger.info("Stopping MCP Hub and cleaning up resources");
+    logger.debug("Stopping MCP Hub and cleaning up resources");
     try {
       await this.mcpHub.cleanup();
-      logger.info("MCP Hub has been successfully stopped and cleaned up");
+      logger.debug("MCP Hub stopped and cleaned up");
       this.mcpHub = null;
     } catch (error) {
       logger.error(
@@ -271,7 +368,7 @@ class ServiceManager {
       try {
         await this.shutdown();
         logger.info("Graceful shutdown completed successfully");
-        process.exit(0);
+        process.exit(process.exitCode || 0);
       } catch (error) {
         logger.error(
           "SHUTDOWN_ERROR",
@@ -280,9 +377,10 @@ class ServiceManager {
             error: error.message,
             stack: error.stack,
           },
-          true,
+          false,
           1
         );
+        process.exit(1);
       }
     };
 
@@ -291,31 +389,40 @@ class ServiceManager {
   }
 
   async shutdown() {
-    this.setState(HubState.STOPPING)
-    logger.info("Starting graceful shutdown process");
-
-    // Close MCP server endpoint
-    if (mcpServerEndpoint) {
-      try {
-        await mcpServerEndpoint.close();
-        mcpServerEndpoint = null;
-      } catch (error) {
-        logger.debug(`Error closing MCP server endpoint: ${error.message}`);
-      }
+    if (this.shutdownPromise) {
+      return this.shutdownPromise;
     }
 
-    //INFO:Sometimes this might take some time, keeping the process alive, this might cause issue when restarting 
-    //INFO: MUST catch the error here to avoid unhandled rejection, which will again call shutdown() leading to infinite loop
-    this.stopServer().catch((error) => {
-      // Mostly happens when the server is already stopped (race condition)
-      logger.debug(`Error stopping HTTP server: ${error.message}`);
-    })
-    await Promise.allSettled([
-      this.stopMCPHub(),
-      this.sseManager.shutdown(),
-      this.workspaceCache.shutdown()
-    ]);
-    this.setState(HubState.STOPPED)
+    this.shutdownPromise = (async () => {
+      this.access.revoke();
+      this.setState(HubState.STOPPING)
+      logger.debug("Starting graceful shutdown process");
+
+      // Close MCP server endpoint
+      if (mcpServerEndpoint) {
+        try {
+          await mcpServerEndpoint.close();
+          mcpServerEndpoint = null;
+        } catch (error) {
+          logger.debug(`Error closing MCP server endpoint: ${error.message}`);
+        }
+      }
+
+      //INFO:Sometimes this might take some time, keeping the process alive, this might cause issue when restarting 
+      //INFO: MUST catch the error here to avoid unhandled rejection, which will again call shutdown() leading to infinite loop
+      this.stopServer().catch((error) => {
+        // Mostly happens when the server is already stopped (race condition)
+        logger.debug(`Error stopping HTTP server: ${error.message}`);
+      })
+      await Promise.allSettled([
+        this.stopMCPHub(),
+        this.sseManager.shutdown(),
+        this.workspaceCache.shutdown()
+      ]);
+      this.setState(HubState.STOPPED)
+    })();
+
+    return this.shutdownPromise;
   }
 }
 
@@ -325,15 +432,26 @@ registerRoute("GET", "/events", "Subscribe to server events", async (req, res) =
     if (!serviceManager?.sseManager) {
       throw new ServerError("SSE manager not initialized");
     }
+    // Capture pre-connection history before addConnection() broadcasts its own connect log
+    const logHistory = logger.getHistory();
     // Add client connection
     const connection = await serviceManager.sseManager.addConnection(req, res);
     // Send initial state
     connection.send(EventTypes.HUB_STATE, serviceManager.getState());
+    // Replay buffered startup/recent logs in a single SSE event
+    if (logHistory.length > 0) {
+      connection.send(EventTypes.LOG_HISTORY, { entries: logHistory });
+    }
   } catch (error) {
-    logger.error('SSE_SETUP_ERROR', 'Failed to setup SSE connection', {
-      error: error.message,
-      stack: error.stack
-    });
+    logger.error(
+      'SSE_SETUP_ERROR',
+      'Failed to setup SSE connection',
+      {
+        error: error.message,
+        stack: error.stack
+      },
+      false
+    );
 
     // Ensure response is ended
     if (!res.writableEnded) {
@@ -365,7 +483,7 @@ app.post("/messages", async (req, res) => {
     }
     await mcpServerEndpoint.handleMCPMessage(req, res);
   } catch (error) {
-    logger.warn('Failed to handle MCP message');
+    logger.warn(`Failed to handle MCP message: ${error.message}`);
     if (!res.headersSent) {
       res.status(500).send('Error handling MCP message');
     }
@@ -379,12 +497,17 @@ registerRoute(
   "Get marketplace catalog with filtering and sorting",
   async (req, res) => {
     const { search, category, tags, sort } = req.query;
+    const normalizedTags = Array.isArray(tags)
+      ? tags.flatMap((t) => String(t).split(",")).filter(Boolean)
+      : typeof tags === "string" && tags.length > 0
+        ? tags.split(",").filter(Boolean)
+        : undefined;
     try {
       const servers = await marketplace.getCatalog({
-        search,
-        category,
-        tags: tags ? tags.split(",") : undefined,
-        sort,
+        search: typeof search === "string" ? search : undefined,
+        category: typeof category === "string" ? category : undefined,
+        tags: normalizedTags,
+        sort: typeof sort === "string" ? sort : undefined,
       });
       res.json({
         servers,
@@ -453,10 +576,10 @@ registerRoute(
   "Start a server",
   async (req, res) => {
     const { server_name } = req.body;
+    if (!server_name) {
+      throw new ValidationError("Missing server name", { field: "server_name" });
+    }
     try {
-      if (!server_name) {
-        throw new ValidationError("Missing server name", { field: "server_name" });
-      }
       const status = await serviceManager.mcpHub.startServer(server_name);
       res.json({
         status: "ok",
@@ -470,7 +593,7 @@ registerRoute(
         changes: {
           modified: [server_name],
         }
-      })
+      });
     }
   }
 );
@@ -482,10 +605,10 @@ registerRoute(
   "Stop a server",
   async (req, res) => {
     const { server_name } = req.body;
+    if (!server_name) {
+      throw new ValidationError("Missing server name", { field: "server_name" });
+    }
     try {
-      if (!server_name) {
-        throw new ValidationError("Missing server name", { field: "server_name" });
-      }
       const { disable } = req.query;
       const status = await serviceManager.mcpHub.stopServer(
         server_name,
@@ -503,7 +626,7 @@ registerRoute(
         changes: {
           modified: [server_name],
         }
-      })
+      });
     }
   }
 );
@@ -512,6 +635,8 @@ registerRoute(
 registerRoute("GET", "/health", "Check server health", async (req, res) => {
   const healthData = {
     status: "ok",
+    local_auth: 1,
+    workspace_digest: process.env.MCP_HUB_WORKSPACE_SHA256 || null,
     state: serviceManager?.state || HubState.STARTING,
     server_id: SERVER_ID,
     version: process.env.VERSION,
@@ -598,10 +723,17 @@ registerRoute("POST", "/restart", "Restart MCP Hub", async (req, res) => {
 // For usual restarts use the /restart endpoint
 registerRoute("POST", "/hard-restart", "Hard Restart MCP Hub", async (req, res) => {
   try {
-
-    if (serviceManager.mcpHub) {
-      serviceManager.setState(HubState.RESTARTING)
-      process.emit('SIGTERM')
+    const shouldTerminate = Boolean(serviceManager.mcpHub);
+    if (shouldTerminate) {
+      serviceManager.setState(HubState.RESTARTING);
+      let signaled = false;
+      const triggerShutdown = () => {
+        if (signaled) return;
+        signaled = true;
+        setImmediate(() => process.emit("SIGTERM"));
+      };
+      res.once("finish", triggerShutdown);
+      res.once("close", triggerShutdown);
     }
     res.json({
       status: "ok",
@@ -675,7 +807,7 @@ registerRoute(
         server_name,
         prompt,
         args || {},
-        request_options
+        sanitizeRequestOptions(request_options)
       );
       res.json({
         result,
@@ -713,7 +845,7 @@ registerRoute(
         server_name,
         tool,
         args || {},
-        request_options
+        sanitizeRequestOptions(request_options)
       );
       res.json({
         result,
@@ -746,7 +878,11 @@ registerRoute(
       if (!uri) {
         throw new ValidationError("Missing resource URI", { field: "uri" });
       }
-      const result = await serviceManager.mcpHub.readResource(server_name, uri, request_options);
+      const result = await serviceManager.mcpHub.readResource(
+        server_name,
+        uri,
+        sanitizeRequestOptions(request_options)
+      );
       res.json({
         result,
         timestamp: new Date().toISOString(),
@@ -772,143 +908,66 @@ registerRoute(
       if (!server_name) {
         throw new ValidationError("Missing server name", { field: "server_name" });
       }
-      const connection = serviceManager.mcpHub.getConnection(server_name)
-      const result = await connection.authorize()
+      const connection = serviceManager.mcpHub.getConnection(server_name);
+      if (!connection) {
+        throw new MCPHubError("SERVER_NOT_FOUND", `Server not found: ${server_name}`, {
+          server: server_name,
+        });
+      }
+      const result = await connection.authorize();
       res.json(result);
     } catch (error) {
+      if (isMCPHubError(error)) {
+        throw error;
+      }
       throw wrapError(error, "OPEN_REQUEST_ERROR", error.data || {});
     }
   }
 )
 
-//For cases where mcp-hub is running on a remote system and the oauth callback points to localhost
-registerRoute(
-  "POST",
-  "/oauth/manual_callback",
-  "Handle OAuth callback for manual authorization",
-  async (req, res) => {
-    let code, server_name
-    try {
-
-      const { url } = req.body || {}
-      if (!url) {
-        throw new ValidationError("Missing URL parameter", { field: "url" });
-      }
-      const url_with_code = new URL(url)
-      if (url_with_code.searchParams.has('code')) {
-        code = url_with_code.searchParams.get('code')
-      }
-      if (url_with_code.searchParams.has('server_name')) {
-        server_name = url_with_code.searchParams.get('server_name')
-      }
-      if (!code || !server_name) {
-        throw new ValidationError("Missing code or server_name parameter");
-      }
-      //simulate delay
-      // await new Promise(resolve => setTimeout(resolve, 3000));
-      const connection = serviceManager.mcpHub.getConnection(server_name);
-      await connection.handleAuthCallback(code)
-      // // Still broadcast the update for consistency
+async function completeOAuth(url, manual = false) {
+  const params = callbackParams(url);
+  try {
+    const result = await finishAuthorization(serviceManager.mcpHub, params, manual ? url : undefined);
+    if (result !== "invalid") {
       serviceManager.broadcastSubscriptionEvent(SubscriptionTypes.SERVERS_UPDATED, {
-        changes: {
-          modified: [server_name],
-        }
-      });
-      return res.json({
-        status: "ok",
-        message: `Authorization successful for server '${server_name}'`,
-        server_name,
-        timestamp: new Date().toISOString(),
-      });
-    } catch (error) {
-      throw wrapError(error, "MANUAL_OAUTH_CALLBACK_ERROR", {
-        url: req.body?.url || null,
+        changes: { modified: [params.server_name] },
       });
     }
+    return result;
+  } catch {
+    logger.warn("OAuth authorization did not complete");
+    return "failed";
   }
-)
-registerRoute(
-  "GET",
-  "/oauth/callback",
-  "Handle OAuth callback",
-  async (req, res) => {
-    const { code, server_name } = req.query;
+}
 
-    try {
-      if (!code || !server_name) {
-        throw new ValidationError("Missing code or server_name parameter");
-      }
-      // Send initial processing page
-      res.write(`
-        <html>
-          <head>
-            <title>MCP HUB</title>
-            <style>
-              body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; }
-              .loader { border: 5px solid #f3f3f3; border-top: 5px solid #3498db; border-radius: 50%; width: 50px; height: 50px; animation: spin 1s linear infinite; margin: 20px auto; }
-              @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
-              .hidden { display: none; }
-              .message { margin: 20px 0; font-size: 18px; }
-            </style>
-            <script>
-              function updateStatus(status, message) {
-                document.getElementById('processing').style.display = status === 'processing' ? 'block' : 'none';
-                document.getElementById('success').style.display = status === 'success' ? 'block' : 'none';
-                document.getElementById('error').style.display = status === 'error' ? 'block' : 'none';
-                if (message) {
-                  document.getElementById('errorMessage').textContent = message;
-                }
-              }
-            </script>
-          </head>
-          <body>
-            <div id="processing">
-              <h1>MCP HUB</h1>
-              <h2><code>${server_name}<code> Authorization Processing</h2>
-              <div class="loader"></div>
-              <p class="message">Please wait while mcp-hub completes the authorization...</p>
-            </div>
-            <div id="success" class="hidden">
-              <h1>MCP HUB</h1>
-              <h2><code>${server_name}<code> Authorization Successful</h2>
-              <p class="message">Your server has been authorized successfully!</p>
-              <p>You can close this window and return to the application.</p>
-            </div>
-            <div id="error" class="hidden">
-              <h1>MCP HUB</h1>
-              <h2><code>${server_name}<code> Authorization Failed</h2>
-              <p class="message">An error occurred during authorization:</p>
-              <p id="errorMessage" style="color: red;"></p>
-              <p class="message">For errors like 'fetch failed' (serverless hosting might take time to startup), stopping and starting the MCP Server should help. </p>
-            </div>
-          </body>
-        </html>
-      `);
+function oauthMessage(result) {
+  if (result === "ok") return "Authorization successful.";
+  if (result === "expired") return "Authorization expired. Try again from MCPHub.";
+  if (result === "cancelled") return "Authorization cancelled. Try again from MCPHub.";
+  return "Authorization failed. Start authorization again from MCPHub.";
+}
 
-      const connection = serviceManager.mcpHub.getConnection(server_name);
+registerRoute("POST", "/oauth/manual_callback", "Handle manual authorization", async (req, res) => {
+  let url;
+  try { url = new URL(req.body?.url); } catch { return res.sendStatus(400); }
+  const result = await completeOAuth(url, true);
+  // A deliberate cancellation has been processed. Keep it out of the editor's HTTP error log.
+  if (result === "cancelled") return res.json({ status: result, message: oauthMessage(result) });
+  if (result !== "ok") return res.status(400).json({ error: oauthMessage(result) });
+  res.json({ status: "ok", message: oauthMessage(result), server_name: url.searchParams.get("server_name"),
+    timestamp: new Date().toISOString() });
+});
 
-      await connection.handleAuthCallback(code)
-      res.write('<script>updateStatus("success");</script>');
+registerRoute("GET", "/oauth/callback", "Handle OAuth callback", async (req, res) => {
+  const result = await completeOAuth(new URL(req.originalUrl, "http://localhost"));
+  res.status(result === "ok" ? 200 : 400).type("text/plain").send(oauthMessage(result)
+    + (result === "ok" ? " You may close this window." : ""));
+});
 
-    } catch (error) {
-      logger.error('OAUTH_CALLBACK_ERROR', `Error during OAuth callback: ${error.message}`, {}, false)
-      res.write(`<script>updateStatus("error", "${error.message.replace(/"/g, '\\"')}");</script>`);
-    } finally {
-      // Still broadcast the update for consistency
-      serviceManager.broadcastSubscriptionEvent(SubscriptionTypes.SERVERS_UPDATED, {
-        changes: {
-          modified: [server_name],
-        }
-      });
-      res.end();
-    }
-  }
-);
-
-
-
-// Error handler middleware
+// Router error handler middleware
 router.use((err, req, res, next) => {
+  void next;
   // Determine if it's our custom error or needs wrapping
   const error = isMCPHubError(err)
     ? err
@@ -922,17 +981,45 @@ router.use((err, req, res, next) => {
     res.status(getStatusCode(error)).json({
       error: error.message,
       code: error.code,
-      data: error.data,
+      data: sanitizeErrorData(error.data),
       timestamp: new Date().toISOString(),
     });
   }
 });
 
+// App-level error handler (catches express.json SyntaxError / PayloadTooLargeError before router)
+app.use((err, req, res, next) => {
+  void next;
+  if (res.headersSent) return;
+  if (err?.type === "entity.too.large") {
+    return res.status(413).json({
+      error: "Request payload too large",
+      code: "PAYLOAD_TOO_LARGE",
+      data: {},
+      timestamp: new Date().toISOString(),
+    });
+  }
+  if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
+    return res.status(400).json({
+      error: "Invalid JSON request body",
+      code: "INVALID_JSON",
+      data: {},
+      timestamp: new Date().toISOString(),
+    });
+  }
+  const status = typeof err?.status === "number" ? err.status : 500;
+  res.status(status).json({
+    error: err?.message || "Internal server error",
+    code: err?.code || "INTERNAL_ERROR",
+    data: {},
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Start the server with options
 export async function startServer(options = {}) {
-  serviceManager = new ServiceManager(options);
-
   try {
+    serviceManager = new ServiceManager(options);
     serviceManager.setupSignalHandlers();
 
     // Start HTTP server first to fail fast on port conflicts
@@ -943,21 +1030,27 @@ export async function startServer(options = {}) {
   } catch (error) {
     const wrappedError = wrapError(error, error.code || "SERVER_START_ERROR");
     try {
-      this.setState(HubState.ERROR, {
-        message: wrappedError.message,
-        code: wrappedError.code,
-        data: wrappedError.data,
-      })
-      await serviceManager.shutdown()
-    } catch (e) {
+      if (serviceManager) {
+        serviceManager.setState(HubState.ERROR, {
+          message: wrappedError.message,
+          code: wrappedError.code,
+          data: wrappedError.data,
+        });
+        if (serviceManager.server?.listening) {
+          await serviceManager.shutdown();
+        }
+      }
+    } catch (shutdownErr) {
+      logger.debug(`Error during startup failure cleanup: ${shutdownErr.message}`);
     } finally {
       logger.error(
         wrappedError.code,
         wrappedError.message,
         wrappedError.data,
-        true,
+        false,
         1
       );
+      process.exit(1);
     }
   }
 }

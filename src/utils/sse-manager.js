@@ -1,6 +1,6 @@
 import EventEmitter from 'events';
+import { randomUUID } from 'node:crypto';
 import logger from './logger.js';
-import { v4 as uuidv4 } from 'uuid';
 
 const HEART_BEAT_INTERVAL = 10000;
 
@@ -11,6 +11,7 @@ export const EventTypes = {
   HEARTBEAT: 'heartbeat',
   HUB_STATE: 'hub_state',
   LOG: 'log',
+  LOG_HISTORY: 'log_history',
   SUBSCRIPTION_EVENT: 'subscription_event'
 };
 
@@ -95,6 +96,18 @@ export class SSEManager extends EventEmitter {
           await this.workspaceCache.setShutdownTimer(this.port, this.shutdownDelay);
         }
 
+        // Re-check after awaiting cache write in case a client reconnected in the meantime
+        if (this.connections.size > 0) {
+          if (this.workspaceCache && this.port) {
+            await this.workspaceCache.cancelShutdownTimer(this.port);
+          }
+          return;
+        }
+
+        if (this.shutdownTimer) {
+          clearTimeout(this.shutdownTimer);
+        }
+
         logger.debug(`Starting timer for auto shutdown (${this.shutdownDelay}ms)`);
         this.shutdownTimer = setTimeout(() => {
           logger.info('No active SSE connections, initiating shutdown', {
@@ -129,7 +142,7 @@ export class SSEManager extends EventEmitter {
    * @returns {Object} Connection object
    */
   async addConnection(req, res) {
-    const id = uuidv4();
+    const id = randomUUID();
 
     const connection = {
       id,
@@ -138,24 +151,31 @@ export class SSEManager extends EventEmitter {
       connectedAt: new Date(),
       lastEventAt: new Date(),
       send: (event, data) => {
-        if (res.writableEnded) return false;
+        if (res.writableEnded || connection.state !== ConnectionState.CONNECTED) return false;
 
         try {
           res.write(`event: ${event}\n`);
           res.write(`data: ${JSON.stringify({
             ...data,
-            timestamp: new Date().toISOString()
+            timestamp: data?.timestamp || new Date().toISOString()
           })}\n\n`);
 
           connection.lastEventAt = new Date();
           return true;
         } catch (error) {
-          logger.error('SSE_SEND_ERROR', error.message, {
-            clientId: id,
-            event,
-            error: error.stack
-          });
           connection.state = ConnectionState.ERROR;
+          this.connections.delete(id);
+          logger.log(
+            'error',
+            error.message,
+            {
+              clientId: id,
+              event,
+              error: error.stack
+            },
+            'SSE_SEND_ERROR',
+            { exit: false, skipBroadcast: true }
+          );
           return false;
         }
       }
@@ -163,7 +183,7 @@ export class SSEManager extends EventEmitter {
 
     // Configure SSE headers
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-cache, no-store');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no'); // Disable nginx buffering
 
@@ -180,9 +200,10 @@ export class SSEManager extends EventEmitter {
     // Handle client disconnect
     req.on('close', () => {
       connection.state = ConnectionState.DISCONNECTED;
-      this.connections.delete(id);
-      this.emit('connectionClosed', { id, remaining: this.connections.size });
-      logger.debug('SSE client disconnected');
+      if (this.connections.delete(id)) {
+        this.emit('connectionClosed', { id, remaining: this.connections.size });
+        logger.debug('SSE client disconnected');
+      }
     });
 
     // Cancel any pending shutdown
@@ -194,6 +215,11 @@ export class SSEManager extends EventEmitter {
       if (this.workspaceCache && this.port) {
         await this.workspaceCache.cancelShutdownTimer(this.port);
       }
+    }
+
+    // Client may have disconnected while cancelling shutdown timer
+    if (req.destroyed || res.writableEnded || connection.state !== ConnectionState.CONNECTED) {
+      return connection;
     }
 
     this.connections.set(id, connection);
@@ -269,7 +295,7 @@ export class SSEManager extends EventEmitter {
    * Performs clean shutdown of all SSE connections
    */
   async shutdown() {
-    logger.info(`Shutting down SSE manager (${this.connections.size} connections)`);
+    logger.debug(`Shutting down SSE manager (${this.connections.size} connections)`);
 
     // Clear timers
     if (this.heartbeatTimer) {
@@ -292,6 +318,6 @@ export class SSEManager extends EventEmitter {
     this.connections.clear();
     this.removeAllListeners();
 
-    logger.info('SSE manager shutdown complete');
+    logger.debug('SSE manager shutdown complete');
   }
 }

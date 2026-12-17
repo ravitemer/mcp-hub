@@ -12,25 +12,29 @@ import {
 
 // Mock MCP SDK
 vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
-  Client: vi.fn(() => ({
-    connect: vi.fn(),
-    close: vi.fn(),
-    request: vi.fn(),
-    setNotificationHandler: vi.fn(),
-    getServerVersion: vi.fn(() => ({ name: "test-server", version: "1" })),
-  })),
+  Client: vi.fn(function () {
+    return {
+      connect: vi.fn(),
+      close: vi.fn(),
+      request: vi.fn(),
+      setNotificationHandler: vi.fn(),
+      getServerVersion: vi.fn(() => ({ name: "test-server", version: "1" })),
+    };
+  }),
 }));
 
 vi.mock("@modelcontextprotocol/sdk/client/stdio.js", () => ({
   getDefaultEnvironment: vi.fn(() => ({})),
-  StdioClientTransport: vi.fn(() => ({
-    close: vi.fn(),
-    stderr: {
-      on: vi.fn(),
-    },
-    onerror: null,
-    onclose: null,
-  })),
+  StdioClientTransport: vi.fn(function () {
+    return {
+      close: vi.fn(),
+      stderr: {
+        on: vi.fn(),
+      },
+      onerror: null,
+      onclose: null,
+    };
+  }),
 }));
 
 // Mock logger
@@ -62,11 +66,15 @@ describe("MCPConnection", () => {
 
     // Setup client mock
     client = new Client();
-    Client.mockReturnValueOnce(client);
+    Client.mockImplementationOnce(function () {
+      return client;
+    });
 
     // Setup transport mock
     transport = new StdioClientTransport();
-    StdioClientTransport.mockReturnValueOnce(transport);
+    StdioClientTransport.mockImplementationOnce(function () {
+      return transport;
+    });
 
     // Create connection instance
     connection = new MCPConnection("test-server", mockConfig);
@@ -407,6 +415,100 @@ describe("MCPConnection", () => {
 
       const info = connection.getServerInfo();
       expect(info.uptime).toBe(0);
+    });
+  });
+
+  describe("Remote URL placeholder resolution (#134)", () => {
+    it("resolves server-local env placeholders in remote url and passes resolved url to OAuth provider", async () => {
+      vi.useRealTimers();
+      const remoteConn = new MCPConnection(
+        "remote-env",
+        {
+          type: "sse",
+          env: { TARGET_URL: "https://resolved.example.test/mcp" },
+          url: "${TARGET_URL}",
+        },
+        null,
+        "http://127.0.0.1:37373"
+      );
+
+      const captured = {};
+      const httpTransport = { close: vi.fn(), onerror: null, onclose: null };
+      vi.spyOn(remoteConn, "_createOAuthProvider").mockImplementation((url) => {
+        captured.oauthUrl = url;
+        return { stub: true };
+      });
+      vi.spyOn(remoteConn, "_createStreambleHTTPTransport").mockImplementation(
+        async (_auth, resolvedConfig) => {
+          captured.transportUrl = resolvedConfig.url;
+          return httpTransport;
+        }
+      );
+
+      client.connect.mockResolvedValueOnce(undefined);
+      client.request.mockResolvedValue({});
+      Client.mockImplementationOnce(function () {
+        return client;
+      });
+
+      await remoteConn.connect();
+
+      expect(captured.oauthUrl).toBe("https://resolved.example.test/mcp");
+      expect(captured.transportUrl).toBe("https://resolved.example.test/mcp");
+      expect(remoteConn.status).toBe("connected");
+    });
+
+    it("resolves ${cmd: ...} placeholders in remote url", async () => {
+      vi.useRealTimers();
+      const remoteConn = new MCPConnection(
+        "remote-cmd",
+        {
+          type: "sse",
+          url: "${cmd: node -e \"process.stdout.write('https://cmd.example.test/mcp')\"}",
+        },
+        null,
+        "http://127.0.0.1:37373"
+      );
+
+      let oauthUrl;
+      let transportUrl;
+      vi.spyOn(remoteConn, "_createOAuthProvider").mockImplementation((url) => {
+        oauthUrl = url;
+        return { stub: true };
+      });
+      vi.spyOn(remoteConn, "_createStreambleHTTPTransport").mockImplementation(
+        async (_auth, resolvedConfig) => {
+          transportUrl = resolvedConfig.url;
+          return { close: vi.fn(), onerror: null, onclose: null };
+        }
+      );
+
+      client.connect.mockResolvedValueOnce(undefined);
+      client.request.mockResolvedValue({});
+      Client.mockImplementationOnce(function () {
+        return client;
+      });
+
+      await remoteConn.connect();
+
+      expect(oauthUrl).toBe("https://cmd.example.test/mcp");
+      expect(transportUrl).toBe("https://cmd.example.test/mcp");
+    });
+
+    it("fails cleanly when resolved remote url is invalid", async () => {
+      vi.useRealTimers();
+      const remoteConn = new MCPConnection(
+        "remote-bad",
+        {
+          type: "sse",
+          env: { BAD_URL: "not-a-valid-url" },
+          url: "${BAD_URL}",
+        },
+        null,
+        "http://127.0.0.1:37373"
+      );
+
+      await expect(remoteConn.connect()).rejects.toThrow(/Invalid resolved URL/);
     });
   });
 });

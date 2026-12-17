@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.0] - 2026-12-17
+
+### Breaking Changes
+
+- **Paired Upgrade Required**: Requires `mcphub.nvim` `7.0.0` or newer (`mcp-hub` `5.0.0` introduces mandatory local authentication and separate client roles; older `6.x` plugins will not connect).
+- **Node.js `>= 22.0.0` Required**: Enforced via `package.json` `engines.node`, `esbuild` target (`node22`), and `flake.nix` (`pkgs.nodejs_22`); `dev-watcher` uses `node:fs/promises` `glob()` and `Array.fromAsync()`.
+- **Authenticated Loopback Access**: The local HTTP server binds exclusively to `127.0.0.1`, validates `Host` and `Origin` headers, and requires per-process credentials stored with `0600` permissions in the user's private state directory (`<port>.header` for editor management APIs and `<port>.mcp.header` for external MCP clients).
+- **External MCP Clients (`--stdio` Bridge)**: Direct unauthenticated `http://localhost:37373/mcp` URL entries are no longer accepted. External MCP clients connect through the new `mcp-hub --stdio --port <port>` bridge (or `--server-url https://... --auth-file <path>` for a remote HTTPS gateway).
+
+### Added
+
+- **Local Access Capability Probe**: Added `--check-local-access --version` (`local-auth-v1 <version>`) and `local_auth` / `workspace_digest` fields in `/api/health` so `mcphub.nvim` can verify compatibility consistently at startup, in `:checkhealth`, and during bundled builds.
+- **Stdio Bridge for External MCP Clients**: Added `mcp-hub --stdio` bridge with serialized request handling and a dedicated MCP-only credential separated from management endpoints (`/api/*`).
+- **Workspace Digest Enforcement**: When `MCP_HUB_WORKSPACE_SHA256` is supplied by the editor, `ConfigManager` verifies the reviewed project file's SHA-256 on load and refuses silent reloads if the file changes on disk.
+- **Structured Log Ring Buffer & SSE History Replay**: Added a bounded in-memory log ring buffer in `logger.js` and replayed recent entries as `log_history` on SSE subscription so clients joining after startup still see startup and connection logs.
+- **Documentation, Release Tooling & CI**: Overhauled `README.md`, added dedicated `docs/API.md` and `RELEASING.md`, hardened `scripts/release.sh` (test/build/lint gates, Nix hash updates, `next` default dist-tag, `RELEASE_PREPARE_ONLY=1`, exact ref pushing), updated `SECURITY.md` for GitHub Security Advisories, and added a cross-platform GitHub Actions CI workflow.
+
+### Fixed
+
+- **OAuth Callback & State Hardening**: Switched `/api/oauth/callback` to plain-text responses (`Content-Security-Policy: default-src 'none'`), bound single-use expiring `state` tokens per provider with `timingSafeEqual`, rejected duplicate query params, cleared consumed authorization URLs, renewed cancelled/expired flows, and kept concurrent PKCE verifiers isolated per connection.
+- **Concurrent Cross-Process OAuth Storage**: Added PID-checked file locking, fresh disk read-merge-write, and atomic `0600` temp-file renames for `oauth-storage.json`.
+- **Log Redaction & Private Permissions**: Added automatic redaction of Bearer tokens, `Authorization` headers, sensitive OAuth query parameters, and sensitive structured fields in `logger.js`; removed raw server/header/env objects from `ConfigError` metadata; enforced `0700`/`0600` permissions on logs and state files.
+- **Marketplace, Server & Config Hardening**: Switched `marketplace.js` to shell-free `execFile`, GitHub URL validation, fetch timeouts, and atomic cache writes; guarded HTTP routes with `503` before initialization completes and raised JSON body limits to `4mb`; fixed `mcp/server.js` capability sync and teardown errors; added prototype-pollution guards while normalizing legacy empty `[]` `mcpServers`/`env`/`headers` fields for seamless upgrades from `mcphub.nvim 6.x`; preserved configured server `displayName` values.
+- **Crash & Port-Conflict Resilience**: Cleaned up stale dead-PID entries in `workspaces.json` on startup, guarded `deregister()` by `entry.pid === process.pid`, and switched `workspaces.json` writes to atomic `0600` renames.
+- **Remote URL Placeholders (#134)**: Allowed `${...}` and `${cmd: ...}` placeholders (plus server-local `env` references) in remote server `url` fields by deferring URL parsing until `envResolver.resolveConfig()` completes, validating the resolved URL before connecting, and passing the resolved URL to `MCPHubOAuthProvider`.
+- **Remote Transport & SSE Cleanup (#144, #140)**: Closed each MCP event stream session only once and terminated remote sessions cleanly before closing the transport.
+- **Dependencies, Nix Packaging & Docs (#132, #141)**: Refreshed dependencies (`@modelcontextprotocol/sdk 1.32.2`, `express 4.22.3`, `esbuild 0.28.2`, `vitest 5.1.2`) achieving `0` `npm audit` vulnerabilities, clarified NixOS/Nixvim `mcp-hub` binary setup alongside `mcphub.nvim`, updated `flake.nix` `npmDepsHash` for `5.0.0`, and fixed reporting links in `SECURITY.md`.
+- **Test Suite & Linting**: Achieved `0` ESLint errors and expanded permanent Vitest coverage to `220` tests across `14` suites covering hub, connection, CLI, local access, OAuth callback/storage, workspace cache, dev watcher, SSE manager, marketplace, MCP endpoint, config digest/placeholder, and security regression checks.
+
 ## [4.2.1] - 2025-08-22
 
 ### Fixed

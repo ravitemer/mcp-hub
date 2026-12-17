@@ -72,16 +72,16 @@ export class EnvResolver {
   async resolveConfig(config, fieldsToResolve = ['env', 'args', 'headers', 'url', 'command', 'cwd']) {
     const resolved = JSON.parse(JSON.stringify(config)); // Deep clone
 
-    // Build context with correct priority: predefinedVars → process.env → globalEnv
+    // Build null-prototype context with correct priority: predefinedVars → process.env → globalEnv
     const globalEnv = this._parseGlobalEnv();
     const predefinedVars = this._resolvePredefinedVars();
-    let context = { ...predefinedVars, ...process.env, ...globalEnv };
+    const context = Object.assign(Object.create(null), predefinedVars, process.env, globalEnv);
 
     // Resolve env field first if present (provides context for other fields)
     if (resolved.env && fieldsToResolve.includes('env')) {
       resolved.env = await this._resolveFieldUniversal(resolved.env, context, 'env');
       // Update context with resolved env values (server-specific config wins over global)
-      context = { ...context, ...resolved.env };
+      Object.assign(context, resolved.env);
     }
 
     // Resolve other fields using the updated context
@@ -118,11 +118,11 @@ export class EnvResolver {
           if (arg.startsWith('$') && !arg.startsWith('${')) {
             logger.warn(`DEPRECATED: Legacy argument syntax '$VAR' is deprecated. Use '\${VAR}' instead. Found: ${arg}`);
             const envKey = arg.substring(1);
-            const resolvedValue = context[envKey];
+            const resolvedValue = Object.hasOwn(context, envKey) ? context[envKey] : undefined;
             if (resolvedValue === undefined && this.strict) {
               throw new Error(`Legacy variable '${envKey}' not found`);
             }
-            resolvedArgs.push(resolvedValue || arg);
+            resolvedArgs.push(resolvedValue ?? arg);
           } else {
             resolvedArgs.push(await this._resolveStringWithPlaceholders(arg, context));
           }
@@ -157,18 +157,22 @@ export class EnvResolver {
    */
   async _resolveEnvObject(envConfig, baseContext) {
     const resolved = {};
+    const localContext = Object.assign(Object.create(null), baseContext);
 
     for (const [key, value] of Object.entries(envConfig)) {
       if (value === null || value === '') {
         // Handle null/empty fallback to process.env
-        const fallbackValue = baseContext[key];
+        const fallbackValue = Object.hasOwn(localContext, key) ? localContext[key] : undefined;
         if (fallbackValue === undefined && this.strict) {
           throw new Error(`Variable '${key}' not found`);
         }
-        resolved[key] = fallbackValue || '';
+        resolved[key] = fallbackValue ?? '';
       } else {
         // For non-null/empty values, resolve placeholders
-        resolved[key] = await this._resolveStringWithPlaceholders(value, baseContext);
+        resolved[key] = await this._resolveStringWithPlaceholders(value, localContext);
+      }
+      if (typeof resolved[key] !== 'string' || !resolved[key].includes('${')) {
+        localContext[key] = resolved[key];
       }
     }
 
@@ -215,7 +219,7 @@ export class EnvResolver {
             ? resolvedContent.slice(4) // Remove "env:" prefix
             : resolvedContent;
 
-          resolvedValue = context[actualVar];
+          resolvedValue = Object.hasOwn(context, actualVar) ? context[actualVar] : undefined;
           if (resolvedValue === undefined) {
             if (this.strict) {
               throw new Error(`Variable '${actualVar}' not found`);
@@ -271,6 +275,8 @@ export class EnvResolver {
         if (char === '$' && i + 1 < strLength && str[i + 1] === '{') {
           braceCount++;
           i++; // Skip the '{' to avoid double counting
+        } else if (char === '{') {
+          braceCount++;
         } else if (char === '}') {
           braceCount--;
           if (braceCount === 0) {

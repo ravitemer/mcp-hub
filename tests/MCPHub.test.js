@@ -7,26 +7,30 @@ import { ServerError } from "../src/utils/errors.js";
 
 // Mock ConfigManager
 vi.mock("../src/utils/config.js", () => {
-  const MockConfigManager = vi.fn(() => ({
-    loadConfig: vi.fn(),
-    watchConfig: vi.fn(),
-    getConfig: vi.fn(),
-    updateConfig: vi.fn(),
-    on: vi.fn(),
-  }));
+  const MockConfigManager = vi.fn(function () {
+    return {
+      loadConfig: vi.fn(),
+      watchConfig: vi.fn(),
+      getConfig: vi.fn(),
+      updateConfig: vi.fn(),
+      on: vi.fn(),
+    };
+  });
   return { ConfigManager: MockConfigManager };
 });
 
 // Mock MCPConnection
 vi.mock("../src/MCPConnection.js", () => {
-  const MockConnection = vi.fn(() => ({
-    on: vi.fn(),
-    connect: vi.fn(),
-    disconnect: vi.fn(),
-    getServerInfo: vi.fn(),
-    callTool: vi.fn(),
-    readResource: vi.fn(),
-  }));
+  const MockConnection = vi.fn(function () {
+    return {
+      on: vi.fn(),
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      getServerInfo: vi.fn(),
+      callTool: vi.fn(),
+      readResource: vi.fn(),
+    };
+  });
   return { MCPConnection: MockConnection };
 });
 
@@ -58,12 +62,16 @@ describe("MCPHub", () => {
 
     // Setup ConfigManager mock
     configManager = new ConfigManager();
-    ConfigManager.mockReturnValue(configManager);
+    ConfigManager.mockImplementation(function () {
+      return configManager;
+    });
     configManager.getConfig.mockReturnValue(mockConfig);
 
     // Setup MCPConnection mock
     connection = new MCPConnection();
-    MCPConnection.mockReturnValueOnce(connection);
+    MCPConnection.mockImplementationOnce(function () {
+      return connection;
+    });
     connection.getServerInfo.mockReturnValue({
       name: "server1",
       status: "connected",

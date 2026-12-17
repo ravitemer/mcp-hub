@@ -2,17 +2,11 @@
 
 import yargs from "yargs";
 import { hideBin } from "yargs/helpers";
-import { startServer } from "../server.js";
-import logger from "./logger.js";
 import { readFileSync } from 'fs';
-import {
-  isMCPHubError,
-} from "./errors.js";
 import { fileURLToPath } from "url";
 import { join } from "path";
 
-// VERSION will be injected from package.json during build
-/* global process.env.VERSION */
+// VERSION is injected from package.json during esbuild bundling (process.env.VERSION)
 
 
 // Read version from package.json while in dev mode to get the latest version
@@ -29,7 +23,7 @@ if (process.env.NODE_ENV != "production") {
 }
 
 // Custom failure handler for yargs
-function handleParseError(msg, err) {
+function handleParseError(logger, msg, err) {
   // Ensure CLI parsing errors exit immediately with proper code
   logger.error(
     "CLI_ARGS_ERROR",
@@ -46,7 +40,30 @@ function handleParseError(msg, err) {
 
 
 async function run() {
-  const argv = yargs(hideBin(process.argv))
+  // An older executable must never silently ignore a required client safeguard.
+  if (process.argv.includes("--check-local-access") && process.argv.includes("--version")) {
+    console.log("local-auth-v1 " + process.env.VERSION);
+    return;
+  }
+  const args = hideBin(process.argv);
+  if (args.includes("--stdio")) {
+    const opts = yargs(args).strict().exitProcess(false).version(false)
+      .usage("mcp-hub --stdio [--port 37373 | --server-url https://hub.example --auth-file PATH]")
+      .boolean("stdio").number("port").string("server-url").string("auth-file")
+      .help().fail(() => { throw new Error("Invalid stdio client options"); });
+    try {
+      const parsed = opts.parseSync();
+      if (parsed.help) return;
+      const { runBridge } = await import("./stdio-bridge.js");
+      await runBridge(parsed);
+    } catch {
+      process.stderr.write("MCPHub client unavailable. Start the hub and verify --port, or supply --server-url and --auth-file.\n");
+      process.exitCode = 1;
+    }
+    return;
+  }
+  let parseFailure = null;
+  const argv = yargs(args)
     .usage("Usage: mcp-hub [options]")
     .version(process.env.VERSION || "v0.0.0")
     .options({
@@ -80,10 +97,31 @@ async function run() {
         default: 0,
       },
     })
+    .check((parsed) => {
+      if (!Number.isInteger(parsed.port) || parsed.port < 1 || parsed.port > 65535) {
+        throw new Error(`Invalid port: ${parsed.port} (expected integer between 1 and 65535)`);
+      }
+      if (!Number.isFinite(parsed["shutdown-delay"]) || parsed["shutdown-delay"] < 0) {
+        throw new Error(`Invalid shutdown-delay: ${parsed["shutdown-delay"]} (expected non-negative number)`);
+      }
+      return true;
+    })
+    .example("mcp-hub --stdio --port 37373", "Connect a stdio client to a running hub")
     .example("mcp-hub --port 3000 --config ./global.json --config ./project.json")
     .help("h")
     .alias("h", "help")
-    .fail(handleParseError).argv;
+    .fail((msg, err) => {
+      parseFailure = { msg, err };
+    })
+    .parseSync();
+
+  if (parseFailure) {
+    const { default: logger } = await import("./logger.js");
+    handleParseError(logger, parseFailure.msg, parseFailure.err);
+    return;
+  }
+
+  const { startServer } = await import("../server.js");
 
   try {
     await startServer({
@@ -94,8 +132,9 @@ async function run() {
       shutdownDelay: argv["shutdown-delay"],
     });
   } catch (error) {
-    process.exit(1)
+    process.stderr.write(`MCP Hub failed to start: ${error?.message || String(error)}\n`);
+    process.exit(1);
   }
 }
 
-run()
+await run();

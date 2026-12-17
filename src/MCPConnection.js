@@ -6,8 +6,7 @@ import {
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
-import ReconnectingEventSource from "reconnecting-eventsource";
-import MCPHubOAuthProvider from "./utils/oauth-provider.js"
+import MCPHubOAuthProvider from "./utils/oauth-provider.js";
 import {
   ListToolsResultSchema,
   ListResourcesResultSchema,
@@ -59,20 +58,17 @@ export class MCPConnection extends EventEmitter {
     // Dev watcher for file changes (stdio servers only)
     this.devWatcher = null;
 
-    // Set display name from marketplace
-    this.displayName = name; // Default to mcpId
-    let serverDescription = ""
-    if (marketplace?.cache?.catalog?.items) {
-      const item = marketplace.cache.catalog.items.find(
-        (item) => item.mcpId === name
+    // Preserve the configured server key (or explicit config.name) as displayName,
+    // and fall back to marketplace metadata only for missing descriptions.
+    this.displayName = config.name || name;
+    let serverDescription = "";
+    const registryServers = marketplace?.cache?.registry?.servers || marketplace?.cache?.catalog?.items;
+    if (Array.isArray(registryServers)) {
+      const item = registryServers.find(
+        (entry) => entry.id === name || entry.mcpId === name
       );
-      if (item?.name) {
-        this.displayName = item.name;
-        serverDescription = item.description || ""
-        logger.debug(`Using marketplace name for server '${name}'`, {
-          name,
-          displayName: item.name,
-        });
+      if (item?.description) {
+        serverDescription = item.description;
       }
     }
     this.config = config;
@@ -92,6 +88,8 @@ export class MCPConnection extends EventEmitter {
     this.authorizationUrl = null;
     this.hubServerUrl = hubServerUrl;
     this.serverInfo = null; // Will store server's reported name/version
+    this._devRestarting = false;
+    this._devRestartPending = null;
 
     // Initialize dev watcher for stdio servers with dev config
     if (this.transportType === 'stdio' && config.dev) {
@@ -158,6 +156,22 @@ export class MCPConnection extends EventEmitter {
       this.status = ConnectionStatus.CONNECTING;
       this.lastStarted = new Date().toISOString();
 
+      // Close any leftover transport before opening a fresh one (e.g. after OAuth exchange)
+      if (this.client) {
+        this.client.onclose = null;
+        this.removeNotificationHandlers();
+        this.client = null;
+      }
+      if (this.transport) {
+        const previousTransport = this.transport;
+        this.transport = null;
+        try {
+          await previousTransport.close();
+        } catch (closeErr) {
+          logger.debug(`'${this.name}': Error closing prior transport before reconnect: ${closeErr.message}`);
+        }
+      }
+
       // Resolve config once for all transport types
       const resolvedConfig = await envResolver.resolveConfig(this.config, [
         'env', 'args', 'command', 'url', 'headers', 'cwd'
@@ -172,9 +186,15 @@ export class MCPConnection extends EventEmitter {
             timeout: CLIENT_CONNECT_TIMEOUT
           });
         } else {
+          // Validate resolved URL before transport / OAuth provider creation
+          try {
+            new URL(resolvedConfig.url);
+          } catch (urlError) {
+            throw new Error(`Invalid resolved URL for server '${this.name}': ${urlError.message}`);
+          }
           //First try the new http transport with fallback to deprecated sse transport
           try {
-            this.authProvider = this._createOAuthProvider()
+            this.authProvider = this._createOAuthProvider(resolvedConfig.url)
             this.transport = await this._createStreambleHTTPTransport(this.authProvider, resolvedConfig)
             this.client = this._createClient();
             await this.client.connect(this.transport, {
@@ -188,7 +208,7 @@ export class MCPConnection extends EventEmitter {
                 return this._handleUnauthorizedConnection()
               } else {
                 logger.debug(`'${this.name}' streamable-http error: ${httpError.message}. Falling back to SSE transport`);
-                this.authProvider = this._createOAuthProvider()
+                this.authProvider = this._createOAuthProvider(resolvedConfig.url)
                 this.transport = await this._createSSETransport(this.authProvider, resolvedConfig);
                 this.client = this._createClient();
                 await this.client.connect(this.transport, {
@@ -221,6 +241,7 @@ export class MCPConnection extends EventEmitter {
       this.setupNotificationHandlers();
 
       // Only mark as connected after capabilities are fetched
+      this.authorizationUrl = null;
       this.status = ConnectionStatus.CONNECTED;
       this.startTime = Date.now();
       this.error = null;
@@ -264,9 +285,16 @@ export class MCPConnection extends EventEmitter {
       LoggingMessageNotificationSchema,
       (notification) => {
         let params = notification.params || {}
-        let data = params.data || {}
+        let data = params.data ?? {}
         let level = params.level || "debug"
-        logger.debug(`["${this.name}" server ${level} log]: ${JSON.stringify(data, null, 2)}`);
+        let summary = typeof data === "string"
+          ? data
+          : (typeof data?.message === "string" ? data.message : "server log");
+        logger.debug(`[${this.name}] ${level}: ${summary}`, {
+          server: this.name,
+          level,
+          data,
+        });
       }
     );
     const map = {
@@ -277,7 +305,7 @@ export class MCPConnection extends EventEmitter {
     // Handle tool list changes
     Object.keys(map).forEach(type => {
       this.client.setNotificationHandler(map[type], async () => {
-        logger.debug(`Received ${type}Changed notification`)
+        logger.debug(`'${this.name}': Received ${type}Changed notification`)
         await this.updateCapabilities(type === "resources" ? ["resources", "resourceTemplates"] : [type]);
         const updatedData = type === "resources" ? {
           resources: this.resources,
@@ -318,7 +346,7 @@ export class MCPConnection extends EventEmitter {
       try {
         const response = await this.client.request({ method }, schema);
         return response;
-      } catch (error) {
+      } catch {
         // logger.debug( `Server '${this.name}' does not support capability '${method}'`);
         return null;
       }
@@ -575,34 +603,54 @@ export class MCPConnection extends EventEmitter {
   }
 
   async disconnect(error) {
-    this.removeNotificationHandlers();
+    const client = this.client;
+    const transport = this.transport;
+    try {
+      if (client) {
+        // Detach close handler so intentional disconnect does not look like an unexpected drop
+        client.onclose = null;
+      }
+      this.removeNotificationHandlers();
 
-    // Stop dev watcher
-    if (this.devWatcher) {
-      await this.devWatcher.stop();
-    }
+      // Stop dev watcher
+      if (this.devWatcher) {
+        await this.devWatcher.stop();
+      }
 
-    if (this.transport) {
-      // First try to terminate the session gracefully
-      if (this.transport.sessionId && typeof this.transport.terminateSession === "function") {
-        try {
-          logger.debug(`'${this.name}': Terminating session before exit...`);
-          await this.transport.terminateSession();
+      if (transport) {
+        // First try to terminate the session gracefully (with bounded timeout)
+        if (transport.sessionId && typeof transport.terminateSession === "function") {
+          let timer;
+          try {
+            logger.debug(`'${this.name}': Terminating session before exit...`);
+            await Promise.race([
+              Promise.resolve(transport.terminateSession()),
+              new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error("Session termination timed out")), 3000);
+              }),
+            ]);
+          } catch (terminateErr) {
+            logger.debug(`'${this.name}': Error terminating session: ${terminateErr.message}`);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
         }
-        catch (error) {
-          logger.debug(`'${this.name}': Error terminating session: ${error.message}`)
+        try {
+          await transport.close();
+        } catch (closeErr) {
+          logger.debug(`'${this.name}': Error closing transport: ${closeErr.message}`);
         }
       }
-      await this.transport.close();
+    } finally {
+      await this.resetState(error);
     }
-    this.resetState(error);
   }
 
   // Create OAuth provider with proper metadata and storage
-  _createOAuthProvider() {
+  _createOAuthProvider(serverUrl = this.config.url) {
     return new MCPHubOAuthProvider({
       serverName: this.name,
-      serverUrl: this.config.url,
+      serverUrl: serverUrl || this.config.url,
       hubServerUrl: this.hubServerUrl
     })
   }
@@ -611,16 +659,21 @@ export class MCPConnection extends EventEmitter {
     if (!this.authorizationUrl) {
       throw new Error(`No authorization URL available for server '${this.name}'`);
     }
-    //validate
-    new URL(this.authorizationUrl)
+    const parsed = new URL(this.authorizationUrl);
+    const isLocalHttp =
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
+    if (parsed.protocol !== "https:" && !isLocalHttp) {
+      throw new Error(`Refusing to open non-HTTPS authorization URL for server '${this.name}'`);
+    }
     // log it in cases where the user in a browserless environment
-    logger.info(`Opening authorization URL for server '${this.name}': ${this.authorizationUrl.toString()}`);
+    logger.info(`Opening authorization URL for '${this.name}'`);
     // Open the authorization URL in the default browser 
-    await open(this.authorizationUrl.toString())
+    await open(parsed.toString());
     //Once the user authorizes, handleAuthCallback is called.
     return {
       authorizationUrl: this.authorizationUrl,
-    }
+    };
   }
 
   async reconnect() {
@@ -635,7 +688,8 @@ export class MCPConnection extends EventEmitter {
     logger.debug(`Handling OAuth callback for server '${this.name}'`);
     await this.transport.finishAuth(code);
     logger.debug(`Successful code exchange for '${this.name}': Authorized, connecting with new tokens`);
-    await this.connect()
+    await this.connect();
+    if (this.status !== ConnectionStatus.CONNECTED) throw new Error("Authorization incomplete");
   }
 
   getServerInfo() {
@@ -682,7 +736,9 @@ export class MCPConnection extends EventEmitter {
     if (stderrStream) {
       stderrStream.on("data", (data) => {
         const errorOutput = data.toString().trim();
-        logger.warn(`${this.name} stderr: ${errorOutput}`)
+        if (errorOutput) {
+          logger.warn(`${this.name} stderr: ${errorOutput}`);
+        }
       });
     }
     return transport
@@ -704,33 +760,13 @@ export class MCPConnection extends EventEmitter {
   }
 
   async _createSSETransport(authProvider, resolvedConfig) {
-
-    // SSE transport setup with reconnection support
-    const reconnectingEventSourceOptions = {
-      max_retry_time: 5000, // Maximum time between retries (5 seconds)
-      // withCredentials: resolvedConfig.headers?.["Authorization"] ? true : false,
-    };
-
-    //HACK: sending reconnectingEventSourceOptions in the SSEClientTransport needs us to create custom fetch function with headers created from authProvider tokens. This way we can use ReconnectingEventSource with necessary options
-    class ReconnectingES extends ReconnectingEventSource {
-      constructor(url, options) {
-        super(url, {
-          ...options || {},
-          ...reconnectingEventSourceOptions
-        })
-      }
-    }
-    // Use ReconnectingEventSource for automatic reconnection
-    global.EventSource = ReconnectingES
     const transport = new SSEClientTransport(new URL(resolvedConfig.url), {
       requestInit: {
         headers: resolvedConfig.headers, // Already resolved with commands support
       },
       authProvider,
-      // INFO:: giving eventSourceInit leading to infinite loop, not needed anymore with global ReconnectingES
-      // eventSourceInit: reconnectingEventSourceOptions
     });
-    return transport
+    return transport;
   }
 
   _createClient() {
@@ -744,23 +780,23 @@ export class MCPConnection extends EventEmitter {
       }
     );
     client.onerror = (error) => {
-      // logger.error("CLIENT_ERROR", `${this.name}: client error: ${error.message}`, {}, false);
       //INFO: onerror is being called for even minor errors, so debug seems more appropriate
-      logger.debug(`'${this.name}' error: ${error.message}`)
+      logger.debug(`'${this.name}' error: ${error.message}`);
     };
 
     client.onclose = () => {
-      logger.debug(`'${this.name}' transport closed`)
-      //This is causing a bug where in the frontend the server is shown as disconnected when we try disconnect() which sets to disconnected and again connect() which sets to connecting. Having this here negated the connecting status.
-      // this.status = [ConnectionStatus.DISCONNECTED, ConnectionStatus.DISABLED].includes(this.status) ? this.status : ConnectionStatus.DISCONNECTED;
+      logger.debug(`'${this.name}' transport closed`);
+      if (this.status === ConnectionStatus.CONNECTED) {
+        this.status = this.disabled ? ConnectionStatus.DISABLED : ConnectionStatus.DISCONNECTED;
+      }
       this.startTime = null;
-      // Emit close event for handling reconnection if needed
+      // Emit close event for handling reconnection / UI updates
       this.emit("connectionClosed", {
         server: this.name,
         type: this.transportType
       });
     };
-    return client
+    return client;
   }
 
   _isAuthError(error) {
@@ -778,46 +814,60 @@ export class MCPConnection extends EventEmitter {
   }
 
   async #handleDevFilesChanged(data) {
+    if (this._devRestarting) {
+      this._devRestartPending = data;
+      return;
+    }
+    this._devRestarting = true;
     try {
-      logger.debug(`Dev file changes detected, restarting server '${this.name}'`)
+      let currentData = data;
+      while (currentData) {
+        this._devRestartPending = null;
+        try {
+          logger.debug(`Dev file changes detected, restarting server '${this.name}'`);
 
-      // Emit dev restart starting event
-      this.emit('devServerRestarting', {
-        changes: { modified: [this.name] },
-        reason: 'dev_file_change',
-        files: data.relativeFiles,
-        timestamp: data.timestamp,
-      });
-      // Perform restart
-      await this.restartForDev();
-      // Emit dev restart completed event
-      this.emit('devServerRestarted', {
-        changes: { modified: [this.name] },
-        reason: 'dev_file_change',
-        files: data.relativeFiles,
-        timestamp: new Date().toISOString(),
-        newCapabilities: this.getServerInfo().capabilities,
-      });
-      logger.debug(`Dev restart completed for server '${this.name}'`);
-    } catch (error) {
-      logger.error(
-        'DEV_RESTART_ERROR',
-        `Failed to restart server '${this.name}' after file changes: ${error.message}`,
-        {
-          server: this.name,
-          files: data.relativeFiles,
-          error: error.message,
-        },
-        false
-      );
-      // Still emit the completed event with error info
-      this.emit('devServerRestarted', {
-        changes: { modified: [this.name] },
-        reason: 'dev_file_change',
-        files: data.relativeFiles,
-        timestamp: new Date().toISOString(),
-        error: error.message,
-      });
+          // Emit dev restart starting event
+          this.emit('devServerRestarting', {
+            changes: { modified: [this.name] },
+            reason: 'dev_file_change',
+            files: currentData.relativeFiles,
+            timestamp: currentData.timestamp,
+          });
+          // Perform restart
+          await this.restartForDev();
+          // Emit dev restart completed event
+          this.emit('devServerRestarted', {
+            changes: { modified: [this.name] },
+            reason: 'dev_file_change',
+            files: currentData.relativeFiles,
+            timestamp: new Date().toISOString(),
+            newCapabilities: this.getServerInfo().capabilities,
+          });
+          logger.debug(`Dev restart completed for server '${this.name}'`);
+        } catch (error) {
+          logger.error(
+            'DEV_RESTART_ERROR',
+            `Failed to restart server '${this.name}' after file changes: ${error.message}`,
+            {
+              server: this.name,
+              files: currentData.relativeFiles,
+              error: error.message,
+            },
+            false
+          );
+          // Still emit the completed event with error info
+          this.emit('devServerRestarted', {
+            changes: { modified: [this.name] },
+            reason: 'dev_file_change',
+            files: currentData.relativeFiles,
+            timestamp: new Date().toISOString(),
+            error: error.message,
+          });
+        }
+        currentData = this._devRestartPending;
+      }
+    } finally {
+      this._devRestarting = false;
     }
   }
 
@@ -826,9 +876,16 @@ export class MCPConnection extends EventEmitter {
     const currentConfig = this.config;
     const devWatcher = this.devWatcher; // Preserve dev watcher
     // Disconnect current connection (but keep dev watcher running)
+    if (this.client) {
+      this.client.onclose = null;
+    }
     this.removeNotificationHandlers();
     if (this.transport) {
-      await this.transport.close();
+      try {
+        await this.transport.close();
+      } catch (closeErr) {
+        logger.debug(`'${this.name}': Error closing transport during dev restart: ${closeErr.message}`);
+      }
     }
     // Reset connection state using resetState
     await this.resetState();

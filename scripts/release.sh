@@ -21,8 +21,23 @@ if [[ -n $(git status -s) ]]; then
   exit 1
 fi
 
-# Get version type from argument (patch, minor, or major)
+# Get version type and optional npm dist-tag (default to a non-default tag so
+# promotion to @latest stays an explicit, coordinated step).
 VERSION_TYPE=${1:-patch}
+DIST_TAG=${2:-next}
+PREPARE_ONLY=${RELEASE_PREPARE_ONLY:-0}
+
+if [[ "$DIST_TAG" == "latest" && "${ALLOW_DIRECT_LATEST:-0}" != "1" ]]; then
+  echo "Error: Publishing directly to @latest is blocked by default."
+  echo "Publish to a non-default dist-tag first (e.g. 'next'), verify the matching"
+  echo "mcphub.nvim release, then run: npm dist-tag add mcp-hub@<version> latest"
+  echo "Set ALLOW_DIRECT_LATEST=1 only if you intentionally want a direct @latest publish."
+  exit 1
+fi
+
+# Run lint and tests before modifying version files
+npm run lint
+npm test
 
 # Store original version before any changes
 ORIGINAL_VERSION=$(node -p "require('./package.json').version")
@@ -58,14 +73,35 @@ else
     fi
 fi
 
-# Calculate new hash
-echo "Calculating npm dependencies hash..."
-NEW_HASH=$(nix --extra-experimental-features 'nix-command flakes' run nixpkgs#prefetch-npm-deps -- ./package-lock.json)
+# Build with the updated version embedded in dist/cli.js
+npm run build
 
-# Update both version and hash in flake.nix
+# Calculate new Nix npmDepsHash if nix is available
+NIX_BIN="$(command -v nix 2>/dev/null || true)"
+if [[ -z "$NIX_BIN" && -x /nix/var/nix/profiles/default/bin/nix ]]; then
+    NIX_BIN="/nix/var/nix/profiles/default/bin/nix"
+fi
+
+NEW_HASH=""
+if [[ -n "$NIX_BIN" ]]; then
+    echo "Calculating npm dependencies hash..."
+    NEW_HASH=$("$NIX_BIN" --extra-experimental-features 'nix-command flakes' run nixpkgs#prefetch-npm-deps -- ./package-lock.json)
+else
+    echo "Warning: 'nix' not found in PATH — updating version in flake.nix only."
+    echo "If dependencies changed, copy the computed npmDepsHash from GitHub Actions 'nix-check' after pushing."
+fi
+
+# Update version (and npmDepsHash when computed) in flake.nix portably (macOS & Linux)
 echo "Updating flake.nix..."
-sed -i "s|version = \"[0-9]*\.[0-9]*\.[0-9]*\"|version = \"$CURRENT_VERSION\"|" flake.nix
-sed -i "s|npmDepsHash = \"sha256-[A-Za-z0-9+/]*=\";|npmDepsHash = \"$NEW_HASH\";|" flake.nix
+CURRENT_VERSION="$CURRENT_VERSION" NEW_HASH="$NEW_HASH" node -e '
+const fs = require("fs");
+let flake = fs.readFileSync("flake.nix", "utf8");
+flake = flake.replace(/version = "[0-9]+\.[0-9]+\.[0-9]+";/, `version = "${process.env.CURRENT_VERSION}";`);
+if (process.env.NEW_HASH) {
+  flake = flake.replace(/npmDepsHash = "sha256-[A-Za-z0-9+/]+=";/, `npmDepsHash = "${process.env.NEW_HASH}";`);
+}
+fs.writeFileSync("flake.nix", flake, "utf8");
+'
 
 # Create a single commit with all changes
 git add package.json package-lock.json flake.nix
@@ -86,23 +122,33 @@ else
     RELEASE_NOTES="Release version ${CURRENT_VERSION}"
 fi
 
+if [[ "$PREPARE_ONLY" == "1" ]]; then
+    echo "Prepared local commit and tag v${CURRENT_VERSION} (RELEASE_PREPARE_ONLY=1)."
+    echo "Nothing was pushed or published."
+    exit 0
+fi
+
 # Ask for confirmation before publishing
-read -p "Ready to publish v${CURRENT_VERSION} to npm and GitHub. Continue? (y/N) " -n 1 -r
+read -p "Ready to publish v${CURRENT_VERSION} to npm dist-tag '${DIST_TAG}' and push main + tag v${CURRENT_VERSION}. Continue? (y/N) " -n 1 -r
 echo    # Move to a new line
 if [[ $REPLY =~ ^[Yy]$ ]]
 then
     
-    echo "Publishing to npm..."
-    npm publish --auth-type=legacy
+    echo "Publishing to npm under dist-tag '${DIST_TAG}'..."
+    npm publish --tag "${DIST_TAG}"
     
-    # Push all changes and tags
-    git push origin main --tags
+    # Push only main and the created release tag (never all local tags)
+    git push origin main "refs/tags/v${CURRENT_VERSION}"
     
     # Create GitHub release
     echo "Creating GitHub release..."
     echo "$RELEASE_NOTES" | gh release create "v${CURRENT_VERSION}" --title "v${CURRENT_VERSION}" --notes-file -
 
-    echo "🎉 v${CURRENT_VERSION} release complete!"
+    echo "🎉 v${CURRENT_VERSION} published to npm tag '${DIST_TAG}'!"
+    if [[ "$DIST_TAG" != "latest" ]]; then
+        echo "Next, verify the package and matching mcphub.nvim release, then promote:"
+        echo "  npm dist-tag add mcp-hub@${CURRENT_VERSION} latest"
+    fi
 else
     # Cleanup if user cancels
     echo "Publishing canceled. Cleaning up..."

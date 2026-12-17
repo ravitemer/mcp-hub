@@ -1,8 +1,10 @@
 import { build } from 'esbuild';
-import { readFileSync } from 'fs';
+import { chmodSync, readFileSync, rmSync } from 'fs';
 
 async function buildApp() {
   try {
+    rmSync('dist', { recursive: true, force: true });
+
     // Read version from package.json
     const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
     const version = pkg.version;
@@ -11,7 +13,7 @@ async function buildApp() {
       entryPoints: ['src/utils/cli.js'],
       bundle: true,
       platform: 'node',
-      target: 'node18',
+      target: 'node22',
       format: 'esm',
       outfile: 'dist/cli.js',
       banner: {
@@ -21,20 +23,18 @@ const require = createRequire(import.meta.url);
 globalThis.require = require;
 `
       },
-      external: [
-        // These packages will be bundled
-        // '@modelcontextprotocol/sdk',
-        // 'express',
-        // 'yargs',
-        // 'reconnecting-eventsource',
-      ],
+      external: [],
       define: {
         'process.env.NODE_ENV': '"production"',
         'process.env.VERSION': `"${version}"` // Inject version from package.json
       },
+      keepNames: true,
       minify: true,
       sourcemap: false,
     });
+    if (process.platform !== 'win32') {
+      chmodSync('dist/cli.js', 0o755);
+    }
     console.log('Build complete!', result);
   } catch (err) {
     console.error('Build failed:', err);

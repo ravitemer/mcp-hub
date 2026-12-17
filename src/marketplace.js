@@ -1,62 +1,83 @@
 import fs from "fs/promises";
 import path from "path";
+import { randomBytes } from "node:crypto";
 import { promisify } from "util";
-import { exec as execCb } from "child_process";
+import { execFile as execFileCb } from "child_process";
 import logger from "./utils/logger.js";
 import { MCPHubError } from "./utils/errors.js";
 import { getCacheDirectory } from "./utils/xdg-paths.js";
 
-const exec = promisify(execCb);
+const execFile = promisify(execFileCb);
+const FETCH_TIMEOUT_MS = 10000;
+const CURL_TIMEOUT_MS = 15000;
+const CURL_MAX_BUFFER = 10 * 1024 * 1024;
+const GITHUB_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 
 /**
- * Check if curl is available and execute curl command
+ * Check if curl is available and execute curl command safely without a shell
  * @param {string} url - URL to fetch
  * @param {Object} options - Fetch options
- * @returns {Promise<{ok: boolean, status: number, json: () => Promise<any>}>}
+ * @returns {Promise<{ok: boolean, status: number, statusText: string, json: () => Promise<any>, text: () => Promise<string>}>}
  */
 async function executeCurl(url, options = {}) {
   try {
-    // Check if curl exists
-    await exec('curl --version');
-
-    // Base command with silent mode
-    let curlCmd = ['curl', '-s'];
-
-    if (options.method === 'POST') {
-      curlCmd.push('-X', 'POST');
+    const parsedUrl = new URL(url);
+    if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+      throw new Error(`Unsupported URL protocol: ${parsedUrl.protocol}`);
     }
 
-    if (options.headers) {
+    // Check if curl exists
+    await execFile("curl", ["--version"], { timeout: 5000 });
+
+    // Base command with silent mode + trailing HTTP status code
+    const curlArgs = ["-sS", "-L", "--max-time", String(Math.ceil(CURL_TIMEOUT_MS / 1000)), "-w", "\n%{http_code}"];
+
+    if (options.method && typeof options.method === "string") {
+      curlArgs.push("-X", options.method);
+    }
+
+    if (options.headers && typeof options.headers === "object") {
       Object.entries(options.headers).forEach(([key, value]) => {
-        curlCmd.push('-H', `"${key}: ${value}"`);
+        curlArgs.push("-H", `${key}: ${value}`);
       });
     }
 
-    if (options.body) {
-      // Handle body data properly
-      const processedBody = typeof options.body === 'string' ?
-        options.body :
-        JSON.stringify(options.body);
-      curlCmd.push('-d', `'${processedBody}'`);
+    if (options.body !== undefined) {
+      const processedBody = typeof options.body === "string"
+        ? options.body
+        : JSON.stringify(options.body);
+      curlArgs.push("-d", processedBody);
     }
 
-    curlCmd.push(url);
+    curlArgs.push("--", parsedUrl.toString());
 
-    const { stdout } = await exec(curlCmd.join(' '));
+    const { stdout } = await execFile("curl", curlArgs, {
+      timeout: CURL_TIMEOUT_MS,
+      maxBuffer: CURL_MAX_BUFFER,
+    });
 
-    // If we get output, try to parse it as JSON
-    if (stdout) {
-      return {
-        ok: true,  // Since we got a response
-        status: 200,
-        json: async () => JSON.parse(stdout)
-      };
+    if (typeof stdout !== "string" || stdout.length === 0) {
+      throw new Error("No response from curl");
     }
 
-    throw new Error('No response from curl');
+    let body = stdout;
+    let status = 200;
+    const statusMatch = stdout.match(/(?:^|\n)(\d{3})$/);
+    if (statusMatch) {
+      status = Number.parseInt(statusMatch[1], 10);
+      body = stdout.slice(0, statusMatch.index);
+    }
+
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: "",
+      json: async () => JSON.parse(body),
+      text: async () => body,
+    };
   } catch (error) {
-    throw new MarketplaceError('Failed to execute curl command', {
-      error: error.message
+    throw new MarketplaceError("Failed to execute curl command", {
+      error: error.message,
     });
   }
 }
@@ -68,7 +89,11 @@ async function executeCurl(url, options = {}) {
  */
 async function fetchWithFallback(url, options = {}) {
   try {
-    return await fetch(url, options);
+    const fetchOptions = {
+      ...options,
+      signal: options.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    };
+    return await fetch(url, fetchOptions);
   } catch (error) {
     logger.warn("Fetch failed, falling back to curl", { error: error.message });
     return await executeCurl(url, options);
@@ -180,7 +205,16 @@ export class Marketplace {
       try {
         const content = await fs.readFile(this.cacheFile, "utf-8");
         const loaded = JSON.parse(content);
-        this.cache = loaded
+        this.cache = {
+          registry: loaded?.registry || null,
+          lastFetchedAt: loaded?.lastFetchedAt || null,
+          serverDocumentation:
+            loaded?.serverDocumentation &&
+            typeof loaded.serverDocumentation === "object" &&
+            !Array.isArray(loaded.serverDocumentation)
+              ? loaded.serverDocumentation
+              : {},
+        };
         logger.debug(`Loaded marketplace cache`, {
           lastFetchedAt: this.cache.lastFetchedAt,
           isFresh: this.isCatalogValid(),
@@ -242,13 +276,16 @@ export class Marketplace {
    * @throws {MarketplaceError} If saving fails.
    */
   async saveCache() {
+    const tmp = `${this.cacheFile}.${randomBytes(8).toString("hex")}.tmp`;
     try {
       await fs.writeFile(
-        this.cacheFile,
+        tmp,
         JSON.stringify(this.cache, null, 2),
-        "utf-8"
+        { flag: "wx", encoding: "utf-8" }
       );
+      await fs.rename(tmp, this.cacheFile);
     } catch (error) {
+      await fs.unlink(tmp).catch(() => {});
       throw new MarketplaceError("Failed to save marketplace cache", {
         error: error.message,
       });
@@ -332,14 +369,44 @@ export class Marketplace {
    * @returns {Promise<string|null>} The README content as a string, or null if not found/failed.
    */
   async #fetchReadmeContent(repoUrl) {
-    const match = repoUrl.match(/github\.com\/([^\/]+)\/([^\/]+)/);
-    if (!match) {
+    if (typeof repoUrl !== "string" || !repoUrl) {
+      return null;
+    }
+    let parsed;
+    try {
+      parsed = new URL(repoUrl);
+    } catch {
+      logger.debug(`Invalid repository URL: ${repoUrl}`);
+      return null;
+    }
+    if (
+      parsed.protocol !== "https:" ||
+      (parsed.hostname !== "github.com" && parsed.hostname !== "www.github.com")
+    ) {
       logger.debug(`URL is not a GitHub repository: ${repoUrl}`);
       return null;
     }
-    const [, owner, repo] = match;
-    const readmePaths = ['main', 'master'].map(branch =>
-      `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/README.md`
+
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const owner = segments[0];
+    const repo = segments[1]?.replace(/\.git$/, "");
+    if (
+      !owner ||
+      !repo ||
+      owner === "." ||
+      owner === ".." ||
+      repo === "." ||
+      repo === ".." ||
+      !GITHUB_SEGMENT_RE.test(owner) ||
+      !GITHUB_SEGMENT_RE.test(repo)
+    ) {
+      logger.debug(`URL does not have valid GitHub owner/repo segments: ${repoUrl}`);
+      return null;
+    }
+
+    const readmePaths = ["main", "master"].map(
+      (branch) =>
+        `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${branch}/README.md`
     );
 
     for (const readmeUrl of readmePaths) {
@@ -418,15 +485,15 @@ export class Marketplace {
    * @returns {McpRegistryServer[]} Filtered and sorted items.
    */
   queryCatalog({ search, category, tags, sort } = {}) {
-    let items = this.cache.registry?.servers || [];
+    let items = [...(this.cache.registry?.servers || [])];
 
     if (search) {
-      const searchLower = search.toLowerCase();
+      const searchLower = String(search).toLowerCase();
       items = items.filter(
         (item) =>
-          item.name.toLowerCase().includes(searchLower) ||
-          item.description.toLowerCase().includes(searchLower) ||
-          item.tags.some((tag) => tag.toLowerCase().includes(searchLower))
+          (item.name || "").toLowerCase().includes(searchLower) ||
+          (item.description || "").toLowerCase().includes(searchLower) ||
+          (Array.isArray(item.tags) && item.tags.some((tag) => String(tag).toLowerCase().includes(searchLower)))
       );
     }
 
@@ -436,21 +503,22 @@ export class Marketplace {
 
     if (tags && tags.length > 0) {
       items = items.filter((item) =>
-        tags.every((tag) => item.tags.includes(tag))
+        Array.isArray(item.tags) && tags.every((tag) => item.tags.includes(tag))
       );
     }
 
+    const byName = (a, b) => (a.name || "").localeCompare(b.name || "");
     switch (sort) {
       case "stars":
-        items.sort((a, b) => (b.stars || 0) - (a.stars || 0));
+        items.sort((a, b) => ((b.stars || 0) - (a.stars || 0)) || byName(a, b));
         break;
       case "name":
-        items.sort((a, b) => a.name.localeCompare(b.name));
+        items.sort(byName);
         break;
       case "newest":
       default:
         // Use lastCommit if available, otherwise fallback to a static value for consistent sorting
-        items.sort((a, b) => (b.lastCommit || 0) - (a.lastCommit || 0));
+        items.sort((a, b) => ((b.lastCommit || 0) - (a.lastCommit || 0)) || byName(a, b));
     }
 
     return items;

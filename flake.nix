@@ -17,16 +17,16 @@
       systems = ["x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin"];
 
       perSystem = {pkgs, ...}: let
-        nodejs = pkgs.nodejs;
+        nodejs = pkgs.nodejs_22;
 
         mcp-hub = pkgs.buildNpmPackage {
           pname = "mcp-hub";
-          version = "4.2.1";
+          version = "5.0.0";
           src = self;
           inherit nodejs;
 
           nativeBuildInputs = [nodejs];
-          npmDepsHash = "sha256-nyenuxsKRAL0PU/UPSJsz8ftHIF+LBTGdygTqxti38g=";
+          npmDepsHash = "sha256-3ysQDhYfnRhb52aVDFyMG89XJMpV7ED5apd9RN4fdrg=";
         };
       in {
         packages = {

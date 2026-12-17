@@ -1,0 +1,194 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "release/*"
+      - "phase-1*"
+      - "rc*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-pack:
+    name: Test & pack (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint source and scripts
+        run: npm run lint
+
+      - name: Run Vitest suite
+        run: npm test
+
+      - name: Build bundled CLI
+        run: npm run build
+
+      - name: Verify CLI capability probe and package tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$(node dist/cli.js --check-local-access --version | tr -d '\r')"
+          echo "CLI probe output: $OUT"
+          test "$OUT" = "local-auth-v1 5.0.0"
+
+          TGZ="$(npm pack --ignore-scripts --silent | tr -d '\r')"
+          echo "Packed tarball: $TGZ"
+          FILES="$(tar -tzf "$TGZ" | LC_ALL=C sort)"
+          echo "$FILES"
+          EXPECTED=$(printf '%s\n' package/LICENSE.md package/README.md package/dist/cli.js package/package.json | LC_ALL=C sort)
+          test "$FILES" = "$EXPECTED"
+          rm -f "$TGZ"
+
+      - name: Loopback auth, origin, and shutdown smoke test
+        shell: bash
+        run: |
+          node - <<'EOF'
+          import { spawn } from "node:child_process";
+          import { createServer } from "node:net";
+          import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+          import { setTimeout as delay } from "node:timers/promises";
+
+          const dir = mkdtempSync(join(tmpdir(), "mcphub-ci-"));
+          const stateDir = join(dir, "state");
+          mkdirSync(stateDir, { recursive: true });
+          const cfg = join(dir, "servers.json");
+          writeFileSync(cfg, '{"mcpServers":{}}\n');
+
+          const probe = createServer();
+          await new Promise((ok, fail) => probe.once("error", fail).listen(0, "127.0.0.1", ok));
+          const port = probe.address().port;
+          await new Promise(ok => probe.close(ok));
+
+          const env = { ...process.env, XDG_STATE_HOME: stateDir, XDG_DATA_HOME: join(dir, "data") };
+          const hub = spawn(process.execPath, ["dist/cli.js", "--port", String(port), "--config", cfg], {
+            env,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+
+          const headerPath = join(stateDir, "mcp-hub", "auth", `${port}.header`);
+          const mcpHeaderPath = join(stateDir, "mcp-hub", "auth", `${port}.mcp.header`);
+
+          try {
+            let ready = false;
+            for (let i = 0; i < 80; i++) {
+              if (existsSync(headerPath) && existsSync(mcpHeaderPath)) {
+                ready = true;
+                break;
+              }
+              await delay(100);
+            }
+            if (!ready) throw new Error("Hub did not publish local auth header files");
+
+            if (process.platform !== "win32") {
+              const m1 = statSync(headerPath).mode & 0o777;
+              const m2 = statSync(mcpHeaderPath).mode & 0o777;
+              if (m1 !== 0o600 || m2 !== 0o600) {
+                throw new Error(`Expected 0600 header permissions, got 0${m1.toString(8)} / 0${m2.toString(8)}`);
+              }
+            }
+
+            const editorAuth = readFileSync(headerPath, "utf8").trim().slice("Authorization: ".length);
+            const mcpAuth = readFileSync(mcpHeaderPath, "utf8").trim().slice("Authorization: ".length);
+            const base = `http://127.0.0.1:${port}`;
+
+            // Unauthenticated -> 401
+            const rUnauth = await fetch(`${base}/api/health`);
+            if (rUnauth.status !== 401) throw new Error(`Expected 401 unauth, got ${rUnauth.status}`);
+
+            // MCP client credential on management API -> 401
+            const rWrongRole = await fetch(`${base}/api/health`, { headers: { Authorization: mcpAuth } });
+            if (rWrongRole.status !== 401) throw new Error(`Expected 401 wrong role, got ${rWrongRole.status}`);
+
+            // Unexpected Origin -> 403
+            const rBadOrigin = await fetch(`${base}/api/health`, {
+              headers: { Authorization: editorAuth, Origin: "https://evil.example" },
+            });
+            if (rBadOrigin.status !== 403) throw new Error(`Expected 403 bad origin, got ${rBadOrigin.status}`);
+
+            // Authenticated editor -> 200 with version 5.0.0 & local_auth: 1
+            const rOk = await fetch(`${base}/api/health`, { headers: { Authorization: editorAuth } });
+            if (rOk.status !== 200) throw new Error(`Expected 200 editor health, got ${rOk.status}`);
+            const body = await rOk.json();
+            if (body.version !== "5.0.0" || body.local_auth !== 1) {
+              throw new Error(`Unexpected health payload: ${JSON.stringify(body)}`);
+            }
+            console.log(`PASS loopback auth smoke test on ${process.platform} (${process.version})`);
+          } finally {
+            hub.kill();
+            await Promise.race([new Promise(ok => hub.once("exit", ok)), delay(3000)]);
+            rmSync(dir, { recursive: true, force: true });
+          }
+          EOF
+
+  nix-check:
+    name: Nix prefetch-npm-deps & build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@v30
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            keep-env-derivations = true
+            keep-outputs = true
+
+      - name: Compute npmDepsHash and verify flake.nix
+        run: |
+          set -euo pipefail
+          COMPUTED="$(nix run nixpkgs#prefetch-npm-deps -- ./package-lock.json)"
+          CURRENT="$(sed -n 's/.*npmDepsHash = "\([^"]*\)";.*/\1/p' flake.nix)"
+          echo "Computed npmDepsHash: $COMPUTED"
+          echo "Current flake.nix:    $CURRENT"
+          {
+            echo "### Nix \`npmDepsHash\` Check"
+            echo "- Computed from \`package-lock.json\`: \`$COMPUTED\`"
+            echo "- Currently in \`flake.nix\`: \`$CURRENT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$COMPUTED" != "$CURRENT" ]; then
+            echo "::warning::flake.nix npmDepsHash needs updating to $COMPUTED before release!"
+            sed -i "s|npmDepsHash = \"[^\"]*\";|npmDepsHash = \"$COMPUTED\";|" flake.nix
+            NEEDS_UPDATE=1
+          else
+            NEEDS_UPDATE=0
+          fi
+
+          nix build
+          OUT="$(./result/bin/mcp-hub --check-local-access --version)"
+          echo "Nix-built CLI output: $OUT"
+          test "$OUT" = "local-auth-v1 5.0.0"
+
+          if [ "$NEEDS_UPDATE" = "1" ]; then
+            echo "nix build succeeded with computed hash $COMPUTED — please commit that hash to flake.nix."
+            exit 1
+          fi

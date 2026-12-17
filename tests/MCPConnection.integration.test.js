@@ -29,11 +29,13 @@ vi.mock("../src/utils/logger.js", () => ({
 }));
 
 vi.mock("../src/utils/dev-watcher.js", () => ({
-  DevWatcher: vi.fn(() => ({
-    on: vi.fn(),
-    start: vi.fn(),
-    stop: vi.fn(),
-  }))
+  DevWatcher: vi.fn(function () {
+    return {
+      on: vi.fn(),
+      start: vi.fn(),
+      stop: vi.fn(),
+    };
+  })
 }));
 
 // Mock child_process for EnvResolver
@@ -78,7 +80,9 @@ describe("MCPConnection Integration Tests", () => {
       onerror: null,
       onclose: null,
     };
-    Client.mockReturnValue(mockClient);
+    Client.mockImplementation(function () {
+      return mockClient;
+    });
 
     // Setup mock transport
     const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
@@ -88,7 +92,9 @@ describe("MCPConnection Integration Tests", () => {
         on: vi.fn()
       }
     };
-    StdioClientTransport.mockReturnValue(mockTransport);
+    StdioClientTransport.mockImplementation(function () {
+      return mockTransport;
+    });
   });
 
   describe("Basic Connection Lifecycle", () => {
@@ -179,7 +185,9 @@ describe("MCPConnection Integration Tests", () => {
       // Mock HTTP transport (should be tried first)
       const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
       const mockHTTPTransport = { close: vi.fn() };
-      StreamableHTTPClientTransport.mockReturnValue(mockHTTPTransport);
+      StreamableHTTPClientTransport.mockImplementation(function () {
+        return mockHTTPTransport;
+      });
 
       await connection.connect();
 
@@ -228,7 +236,9 @@ describe("MCPConnection Integration Tests", () => {
       // Mock HTTP transport
       const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
       const mockHTTPTransport = { close: vi.fn() };
-      StreamableHTTPClientTransport.mockReturnValue(mockHTTPTransport);
+      StreamableHTTPClientTransport.mockImplementation(function () {
+        return mockHTTPTransport;
+      });
 
       await connection.connect();
 
@@ -273,7 +283,9 @@ describe("MCPConnection Integration Tests", () => {
       // Mock HTTP transport
       const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
       const mockHTTPTransport = { close: vi.fn() };
-      StreamableHTTPClientTransport.mockReturnValue(mockHTTPTransport);
+      StreamableHTTPClientTransport.mockImplementation(function () {
+        return mockHTTPTransport;
+      });
 
       await connection.connect();
 
@@ -371,7 +383,7 @@ describe("MCPConnection Integration Tests", () => {
 
       // Mock transport creation failure
       const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
-      StdioClientTransport.mockImplementation(() => {
+      StdioClientTransport.mockImplementation(function () {
         throw new Error("Transport creation failed");
       });
 

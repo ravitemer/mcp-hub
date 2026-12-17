@@ -3,6 +3,22 @@ import { EventEmitter } from "events";
 import logger from "./logger.js";
 import path from "path";
 
+const IGNORED_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".venv",
+  "venv",
+  "dist",
+  "build",
+  "__pycache__",
+]);
+
+function isIgnoredEntry(filePath) {
+  return String(filePath)
+    .split(/[/\\]/)
+    .some((segment) => IGNORED_DIRS.has(segment));
+}
+
 export class DevWatcher extends EventEmitter {
   constructor(serverName, devConfig) {
     super();
@@ -29,7 +45,7 @@ export class DevWatcher extends EventEmitter {
 
   async start(config) {
     if (config) {
-      this.devConfig = config
+      this.devConfig = this.#normalizeConfig(config);
     }
     if (!this.#shouldEnableDevMode()) {
       return;
@@ -42,47 +58,57 @@ export class DevWatcher extends EventEmitter {
     try {
       const watchingDir = this.devConfig.cwd;
 
-      logger.info(`Starting dev watcher for server '${this.serverName}' in ${watchingDir}`);
+      logger.debug(`Starting dev watcher for server '${this.serverName}' in ${watchingDir}`);
 
       // Use Node.js glob function to resolve patterns to actual files (chokidar v4 approach)
       const { glob } = await import('node:fs/promises');
-      const allFiles = [];
+      const uniqueFiles = new Set();
 
-      // Resolve each pattern to actual files
+      // Resolve each pattern to actual files while excluding heavy dependency/build directories
       for (const pattern of this.devConfig.watch) {
-        const resolvedFiles = await Array.fromAsync(glob(pattern, { cwd: watchingDir }));
-        const absoluteFiles = resolvedFiles.map(file => path.join(watchingDir, file));
-        allFiles.push(...absoluteFiles);
+        const resolvedFiles = await Array.fromAsync(
+          glob(pattern, {
+            cwd: watchingDir,
+            exclude: (entry) => isIgnoredEntry(entry),
+          })
+        );
+        for (const file of resolvedFiles) {
+          if (!isIgnoredEntry(file)) {
+            uniqueFiles.add(path.join(watchingDir, file));
+          }
+        }
       }
 
-      logger.info(`Dev watcher watching ${allFiles.length} files for '${this.serverName}'`);
+      const allFiles = Array.from(uniqueFiles);
+      logger.debug(`Dev watcher watching ${allFiles.length} files for '${this.serverName}'`);
 
       this.watcher = chokidar.watch(allFiles, {
         persistent: true,
         ignoreInitial: true,
+        ignored: (filePath) => isIgnoredEntry(filePath),
         awaitWriteFinish: {
           stabilityThreshold: 100,
           pollInterval: 50
         },
       });
       // Handle file changes with debouncing
-      this.watcher.on('change', (filePath) => this.#handleFileChange(filePath, 'change'));
-      this.watcher.on('add', (filePath) => this.#handleFileChange(filePath, 'add'));
-      this.watcher.on('unlink', (filePath) => this.#handleFileChange(filePath, 'unlink'));
+      this.watcher.on('change', (filePath) => this.#handleFileChange(filePath));
+      this.watcher.on('add', (filePath) => this.#handleFileChange(filePath));
+      this.watcher.on('unlink', (filePath) => this.#handleFileChange(filePath));
       // Handle watcher errors
       this.watcher.on('error', (error) => {
         logger.error('DEV_WATCHER_ERROR', `Dev watcher error for '${this.serverName}': ${error.message}`, {}, false);
       });
 
       this.isWatching = true;
-      logger.info(`Dev watcher started for server '${this.serverName}'`);
+      logger.info(`Dev watcher started for server '${this.serverName}' (${allFiles.length} files)`);
     } catch (error) {
       logger.error('DEV_WATCHER_START_ERROR', `Failed to start dev watcher for '${this.serverName}': ${error.message}`, {}, false);
       throw error;
     }
   }
 
-  #handleFileChange(filePath, eventType) {
+  #handleFileChange(filePath) {
     // Add file to changed files set
     this.changedFiles.add(filePath);
 

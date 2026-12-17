@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { getXDGDirectory } from './xdg-paths.js';
@@ -17,6 +18,7 @@ export class WorkspaceCacheManager extends EventEmitter {
         this.watcher = null;
         this.isWatching = false;
         this.port = options.port || null;
+        this._lockQueue = Promise.resolve();
     }
 
     /**
@@ -33,7 +35,7 @@ export class WorkspaceCacheManager extends EventEmitter {
         try {
             // Ensure the state directory exists
             const stateDir = path.dirname(this.cacheFilePath);
-            await fs.mkdir(stateDir, { recursive: true });
+            await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
 
             // Ensure the cache file exists
             await this._ensureCacheFile();
@@ -111,7 +113,7 @@ export class WorkspaceCacheManager extends EventEmitter {
         try {
             await this._withLock(async () => {
                 const cache = await this._readCache();
-                if (cache[workspaceKey]) {
+                if (cache[workspaceKey] && cache[workspaceKey].pid === process.pid) {
                     delete cache[workspaceKey];
                     await this._writeCache(cache);
                 }
@@ -330,11 +332,9 @@ export class WorkspaceCacheManager extends EventEmitter {
    */
     async _ensureCacheFile() {
         try {
-            await fs.access(this.cacheFilePath);
+            await fs.writeFile(this.cacheFilePath, '{}', { flag: 'wx', mode: 0o600 });
         } catch (error) {
-            if (error.code === 'ENOENT') {
-                await this._writeCache({});
-            } else {
+            if (error.code !== 'EEXIST') {
                 throw error;
             }
         }
@@ -356,39 +356,73 @@ export class WorkspaceCacheManager extends EventEmitter {
     }
 
     /**
-   * Write the workspace cache to disk
+   * Write the workspace cache atomically to disk
    */
     async _writeCache(cache) {
         const content = JSON.stringify(cache, null, 2);
-        await fs.writeFile(this.cacheFilePath, content, 'utf8');
+        const tmp = `${this.cacheFilePath}.${randomBytes(8).toString('hex')}.tmp`;
+        await fs.writeFile(tmp, content, { flag: 'wx', mode: 0o600 });
+        try {
+            await fs.rename(tmp, this.cacheFilePath);
+        } catch (error) {
+            await fs.unlink(tmp).catch(() => {});
+            throw error;
+        }
     }
 
     /**
      * Execute a function with file locking to prevent race conditions
      */
-    async _withLock(fn, _isRetryAfterCleanup = false) {
-        const maxRetries = 10;
-        const retryDelay = 100;
+    async _withLock(fn) {
+        const execute = async () => this._acquireAndRunLock(fn);
+        const queued = this._lockQueue.then(execute, execute);
+        this._lockQueue = queued.catch(() => {});
+        return queued;
+    }
+
+    async _tryBreakStaleLock(forceAfterWait = false) {
+        try {
+            const raw = await fs.readFile(this.lockFilePath, 'utf8');
+            const pid = Number.parseInt(raw.split(':')[0], 10);
+            const isDead = Number.isInteger(pid) && pid > 0 && !(await this._isProcessRunning(pid));
+            const stat = await fs.stat(this.lockFilePath);
+            const isStale = Date.now() - stat.mtimeMs > 30000;
+            if (isDead || isStale || (forceAfterWait && (!Number.isInteger(pid) || pid <= 0))) {
+                await fs.unlink(this.lockFilePath).catch(() => {});
+                return true;
+            }
+        } catch {
+            // Lock disappeared or is still being written
+        }
+        return false;
+    }
+
+    async _acquireAndRunLock(fn) {
+        const maxRetries = 20;
+        const retryDelay = 50;
+        const token = `${process.pid}:${randomBytes(8).toString('hex')}`;
 
         for (let attempt = 0; attempt < maxRetries; attempt++) {
             try {
-                // Simple lock implementation using exclusive file creation
-                await fs.writeFile(this.lockFilePath, process.pid.toString(), { flag: 'wx' });
+                await fs.writeFile(this.lockFilePath, token, { flag: 'wx', mode: 0o600 });
 
                 try {
-                    await fn();
+                    return await fn();
                 } finally {
-                    // Always clean up the lock file
+                    // Verify lock ownership before unlinking
                     try {
-                        await fs.unlink(this.lockFilePath);
-                    } catch (unlinkError) {
-                        // Ignore unlink errors as they're not critical
+                        const current = await fs.readFile(this.lockFilePath, 'utf8');
+                        if (current === token) {
+                            await fs.unlink(this.lockFilePath);
+                        }
+                    } catch {
+                        // Lock already removed
                     }
                 }
-                return; // Success, exit retry loop
             } catch (error) {
                 if (error.code === 'EEXIST') {
-                    // Lock file exists, wait and retry
+                    const cleared = await this._tryBreakStaleLock(false);
+                    if (cleared) continue;
                     await new Promise(resolve => setTimeout(resolve, retryDelay));
                     continue;
                 }
@@ -396,42 +430,40 @@ export class WorkspaceCacheManager extends EventEmitter {
             }
         }
 
-        // If this is already a retry after cleanup, don't try again to avoid infinite recursion
-        if (_isRetryAfterCleanup) {
-            throw new Error(`Failed to acquire lock after cleanup attempt. This may indicate a persistent file system issue.`);
-        }
-
-        // If we've exhausted all retries, try to remove the potentially stale lock file
-        // and retry the entire operation once more
-        try {
-            logger.warn(`Failed to acquire lock after ${maxRetries} attempts, removing potentially stale lock file and retrying`, {
+        // Last check for stale/invalid lock before failing
+        if (await this._tryBreakStaleLock(true)) {
+            logger.warn(`Cleared stale workspace lock file after ${maxRetries} attempts`, {
                 lockFile: this.lockFilePath,
-                attempts: maxRetries,
-                totalWaitTime: maxRetries * retryDelay
             });
-
-            await fs.unlink(this.lockFilePath);
-
-            // Retry the entire operation once more after cleanup
-            await this._withLock(fn, true);
-
-            logger.info('Successfully acquired lock after cleanup and retry');
-
-        } catch (finalError) {
-            throw new Error(`Failed to acquire lock after ${maxRetries} attempts and cleanup: ${finalError.message}`);
+            await fs.writeFile(this.lockFilePath, token, { flag: 'wx', mode: 0o600 });
+            try {
+                return await fn();
+            } finally {
+                try {
+                    const current = await fs.readFile(this.lockFilePath, 'utf8');
+                    if (current === token) {
+                        await fs.unlink(this.lockFilePath);
+                    }
+                } catch {
+                    // Lock already removed
+                }
+            }
         }
+
+        throw new Error(`Failed to acquire workspace lock after ${maxRetries} attempts`);
     }
 
     /**
    * Check if a process is still running
    */
     async _isProcessRunning(pid) {
+        if (!Number.isInteger(pid) || pid <= 0) return false;
         try {
             // Sending signal 0 checks if process exists without actually sending a signal
             process.kill(pid, 0);
             return true;
         } catch (error) {
-            return false;
+            return error.code === 'EPERM';
         }
     }
 }

@@ -17,10 +17,11 @@
  * - Automatic capability updates when servers are added/removed/restarted
  * 
  * EXAMPLE:
- * Just configure clients with with:
+ * Use a stdio client with the running hub:
  * {
  *  "Hub": {
- *    "url": "http://localhost:${port}/mcp"
+ *    "command": "mcp-hub",
+ *    "args": ["--stdio", "--port", "37373"]
  *  }
  * }
  * The hub automatically namespaces capabilities to avoid conflicts:
@@ -100,9 +101,9 @@ const CAPABILITY_TYPES = {
     handler: {
       method: "resources/read",
       form_error(error) {
-        throw new McpError(ErrorCode.InvalidParams, `Failed to read resource: ${error.message}`);
+        throw new McpError(ErrorCode.InternalError, `Failed to read resource: ${error.message}`);
       },
-      form_params(cap, request) {
+      form_params(cap) {
         return {
           uri: cap.originalName,
         }
@@ -143,7 +144,7 @@ const CAPABILITY_TYPES = {
         }
       },
       form_error(error) {
-        throw new McpError(ErrorCode.InvalidParams, `Failed to read resource: ${error.message}`);
+        throw new McpError(ErrorCode.InternalError, `Failed to get prompt: ${error.message}`);
       }
     }
   },
@@ -157,7 +158,8 @@ export class MCPServerEndpoint {
   constructor(mcpHub) {
     this.mcpHub = mcpHub;
     this.clients = new Map(); // sessionId -> { transport, server, cleanup }
-    this.serversMap = new Map(); // sessionId -> server instance
+    this.serversMap = new Map(); // safeServerId -> connection
+    this._hubListeners = [];
 
     // Store registered capabilities by type
     this.registeredCapabilities = {};
@@ -237,7 +239,7 @@ export class MCPServerEndpoint {
       // Setup call/action handler if schema exists
       if (capType.handler?.callSchema) {
         server.setRequestHandler(capType.handler.callSchema, async (request, extra) => {
-
+          const key = request.params?.[capType.uidField];
           const registeredCap = this.getRegisteredCapability(request, capType.id, capType.uidField);
           if (!registeredCap) {
             throw new McpError(
@@ -247,17 +249,18 @@ export class MCPServerEndpoint {
           }
           const { serverName, originalName } = registeredCap;
           const request_options = {
-            timeout: MCP_REQUEST_TIMEOUT
-          }
+            timeout: MCP_REQUEST_TIMEOUT,
+            ...(extra?.signal ? { signal: extra.signal } : {}),
+          };
           try {
             const result = await this.mcpHub.rawRequest(serverName, {
               method: capType.handler.method,
               params: capType.handler.form_params(registeredCap, request)
-            }, capType.handler.resultSchema, request_options)
+            }, capType.handler.resultSchema, request_options);
             return result;
           } catch (error) {
             logger.debug(`Error executing ${capId} '${originalName}': ${error.message}`);
-            return capType.handler.form_error(error)
+            return capType.handler.form_error(error);
           }
         });
       }
@@ -266,34 +269,46 @@ export class MCPServerEndpoint {
 
   getRegisteredCapability(request, capId, uidField) {
     const capabilityMap = this.registeredCapabilities[capId];
-    let key = request.params[uidField]
+    const key = request.params?.[uidField];
+    if (typeof key !== "string" || key.length === 0) {
+      return null;
+    }
     const registeredCap = capabilityMap.get(key);
     // key might be a resource Template
     if (!registeredCap && capId === CAPABILITY_TYPES.RESOURCES.id) {
-      let [serverName, ...uri] = key.split(DELIMITER);
-      if (!serverName || !uri) {
+      const [serverId, ...uriParts] = key.split(DELIMITER);
+      if (!serverId || uriParts.length === 0) {
         return null; // Invalid format
       }
-      serverName = this.serversMap.get(serverName)?.name
-      return {
-        serverName,
-        originalName: uri.join(DELIMITER),
+      const resolvedName = this.serversMap.get(serverId)?.name;
+      const originalUri = uriParts.join(DELIMITER);
+      if (!resolvedName || !originalUri) {
+        return null;
       }
+      return {
+        serverName: resolvedName,
+        originalName: originalUri,
+      };
     }
-    return registeredCap
+    return registeredCap;
   }
 
   /**
    * Setup listeners for capability changes from managed servers
    */
   setupCapabilitySync() {
+    const addHubListener = (event, handler) => {
+      this.mcpHub.on(event, handler);
+      this._hubListeners.push([event, handler]);
+    };
+
     // For each capability type with syncWithEvents
     Object.values(CAPABILITY_TYPES).forEach(capType => {
       if (capType.syncWithEvents) {
         const { events, capabilityIds } = capType.syncWithEvents;
 
         events.forEach(event => {
-          this.mcpHub.on(event, (data) => {
+          addHubListener(event, () => {
             this.syncCapabilities(capabilityIds);
           });
         });
@@ -301,15 +316,15 @@ export class MCPServerEndpoint {
     });
 
     // Global events that sync ALL capabilities
-    const globalSyncEvents = ['importantConfigChangeHandled'];
+    const globalSyncEvents = ['importantConfigChangeHandled', 'serversChanged', 'devServerRestarted'];
     globalSyncEvents.forEach(event => {
-      this.mcpHub.on(event, (data) => {
+      addHubListener(event, () => {
         this.syncCapabilities(); // Sync all capabilities
       });
     });
 
     // Listen for hub state changes to re-sync all capabilities when servers are ready
-    this.mcpHub.on('hubStateChanged', (data) => {
+    addHubListener('hubStateChanged', (data) => {
       const { state } = data;
       const criticalStates = [HubState.READY, HubState.RESTARTED, HubState.STOPPED, HubState.ERROR];
 
@@ -399,7 +414,9 @@ export class MCPServerEndpoint {
   notifyCapabilityChanges(notificationMethod) {
     for (const { server } of this.clients.values()) {
       try {
-        server[notificationMethod]();
+        Promise.resolve(server[notificationMethod]()).catch((error) => {
+          logger.warn(`Error sending ${notificationMethod} notification: ${error.message}`);
+        });
       } catch (error) {
         logger.warn(`Error sending ${notificationMethod} notification: ${error.message}`);
       }
@@ -499,18 +516,19 @@ export class MCPServerEndpoint {
     res.once("close", cleanup);
     transport.onclose = cleanup;
 
+    server.oninitialized = () => {
+      clientInfo = server.getClientVersion();
+      if (clientInfo) {
+        logger.info(`'${clientInfo.name}' client connected to MCP HUB`);
+      }
+    };
+
     // Connect MCP server to transport
     try {
       await server.connect(transport);
     } catch (error) {
       await cleanup();
       throw error;
-    }
-    server.oninitialized = () => {
-      clientInfo = server.getClientVersion()
-      if (clientInfo) {
-        logger.info(`'${clientInfo.name}' client connected to MCP HUB`)
-      }
     }
   }
 
@@ -565,14 +583,20 @@ export class MCPServerEndpoint {
    * Close all transports and cleanup
    */
   async close() {
+    for (const [event, handler] of this._hubListeners) {
+      this.mcpHub.off(event, handler);
+    }
+    this._hubListeners = [];
+
     for (const { cleanup } of this.clients.values()) {
       await cleanup();
     }
 
-    // Clear all registered capabilities
+    // Clear all registered capabilities and server map
+    this.serversMap.clear();
     Object.values(this.registeredCapabilities).forEach(map => map.clear());
 
-    logger.info('MCP server endpoint closed');
+    logger.debug('MCP server endpoint closed');
   }
 }
 

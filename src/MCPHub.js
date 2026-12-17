@@ -3,7 +3,6 @@ import { ConfigManager } from "./utils/config.js";
 import { MCPConnection } from "./MCPConnection.js";
 import {
   ServerError,
-  ConnectionError,
   ConfigError,
   wrapError,
 } from "./utils/errors.js";
@@ -18,6 +17,27 @@ export class MCPHub extends EventEmitter {
     this.configManager = new ConfigManager(configPathOrObject);
     this.shouldWatchConfig = watch && (typeof configPathOrObject === "string" || Array.isArray(configPathOrObject));
     this.marketplace = marketplace;
+    this._configUpdateQueue = Promise.resolve();
+  }
+
+  _attachConnectionListeners(connection) {
+    ["toolsChanged", "resourcesChanged", "promptsChanged", "notification"].forEach((event) => {
+      connection.on(event, (data) => {
+        this.emit(event, data);
+      });
+    });
+
+    // Setup dev event handlers
+    connection.on("devServerRestarting", (data) => {
+      this.emit("devServerRestarting", data);
+    });
+    connection.on("devServerRestarted", (data) => {
+      this.emit("devServerRestarted", data);
+    });
+    connection.on("connectionClosed", (data) => {
+      this.emit("connectionClosed", data);
+      this.emit("serversChanged", data);
+    });
   }
   async initialize(isRestarting) {
     try {
@@ -47,7 +67,7 @@ export class MCPHub extends EventEmitter {
     const servers = Object.entries(config?.mcpServers || {});
     await this.disconnectAll();
 
-    logger.info(
+    logger.debug(
       `Starting ${servers.length} configured MCP servers in parallel`,
       {
         count: servers.length,
@@ -61,7 +81,7 @@ export class MCPHub extends EventEmitter {
             server: name,
           });
         } else {
-          logger.info(`Initializing MCP server '${name}'`, { server: name });
+          logger.debug(`Initializing MCP server '${name}'`, { server: name });
         }
 
         const connection = new MCPConnection(
@@ -70,19 +90,7 @@ export class MCPHub extends EventEmitter {
           this.marketplace,
           this.hubServerUrl,
         );
-        ["toolsChanged", "resourcesChanged", "promptsChanged", "notification"].forEach((event) => {
-          connection.on(event, (data) => {
-            this.emit(event, data);
-          });
-        });
-
-        // Setup dev event handlers
-        connection.on("devServerRestarting", (data) => {
-          this.emit("devServerRestarting", data);
-        });
-        connection.on("devServerRestarted", (data) => {
-          this.emit("devServerRestarted", data);
-        });
+        this._attachConnectionListeners(connection);
 
         this.connections.set(name, connection);
         await connection.connect();
@@ -138,8 +146,10 @@ export class MCPHub extends EventEmitter {
       serverConfig.disabled = false;
       await this.configManager.updateConfig(config);
     }
-    connection.config = serverConfig
-    return await connection.start();
+    connection.config = serverConfig;
+    const info = await connection.start();
+    this.emit("serversChanged", { server: name, action: "start" });
+    return info;
   }
 
   async stopServer(name, disable = false) {
@@ -159,77 +169,89 @@ export class MCPHub extends EventEmitter {
     if (!connection) {
       throw new ServerError("Server connection not found", { server: name });
     }
-    return await connection.stop(disable);
+    const info = await connection.stop(disable);
+    this.emit("serversChanged", { server: name, action: "stop", disabled: disable });
+    return info;
   }
 
 
   async handleConfigUpdated(newConfig, changes) {
-    try {
-      const isSignificant = !!changes ? (changes.added?.length > 0 || changes.removed?.length > 0 || changes.modified?.length > 0) : false
-      this.emit("configChangeDetected", { newConfig, isSignificant })
-      //Even when some error occured on reloading, send the event to clients
-      if (!newConfig || !changes) {
-        return
-      }
-      if (!isSignificant) {
-        logger.debug("No significant config changes detected")
-        return;
-      }
-      this.emit("importantConfigChanged", changes);
-      const addPromises = changes.added.map(async (name) => {
-        const serverConfig = newConfig.mcpServers[name];
-        await this.connectServer(name, serverConfig);
-        logger.info(`Added new server '${name}'`)
-      })
-
-      const removePromises = changes.removed.map(async (name) => {
-        await this.disconnectServer(name);
-        this.connections.delete(name); // Clean up the connection
-        logger.info(`Removed server ${name}`)
-      })
-
-      const modifiedPromises = changes.modified.map(async (name) => {
-        const serverConfig = newConfig.mcpServers[name];
-        const connection = this.connections.get(name);
-        if (!!serverConfig.disabled !== !!connection?.disabled) {
-          if (serverConfig.disabled) {
-            await this.stopServer(name, true)
-            logger.info(`Server '${name}' disabled`)
-          } else {
-            await this.startServer(name, serverConfig);
-            logger.info(`Server '${name}' enabled`)
-          }
-        } else {
-          // For other changes, reconnect with new config
-          await this.disconnectServer(name);
-          await this.connectServer(name, serverConfig);
-          logger.info(`Updated server '${name}'`)
+    const run = async () => {
+      try {
+        const isSignificant = changes ? (changes.added?.length > 0 || changes.removed?.length > 0 || changes.modified?.length > 0) : false;
+        this.emit("configChangeDetected", { newConfig, isSignificant });
+        //Even when some error occurred on reloading, send the event to clients
+        if (!newConfig || !changes) {
+          return;
         }
-      })
-      await Promise.allSettled([
-        ...addPromises,
-        ...removePromises,
-        ...modifiedPromises,
-      ])
-      this.emit("importantConfigChangeHandled", changes);
-    } catch (error) {
-      logger.error(
-        error.code || "CONFIG_UPDATE_ERROR",
-        error.message || "Error updating configuration",
-        {
-          error: error.message,
-          changes,
-        },
-        false
-      )
-      this.emit("importantConfigChangeHandled", changes);
-    }
+        if (!isSignificant) {
+          logger.debug("No significant config changes detected");
+          return;
+        }
+        this.emit("importantConfigChanged", changes);
+        const addPromises = changes.added.map(async (name) => {
+          const serverConfig = newConfig.mcpServers[name];
+          await this.connectServer(name, serverConfig);
+          logger.info(`Added new server '${name}'`);
+        });
+
+        const removePromises = changes.removed.map(async (name) => {
+          const existing = this.connections.get(name);
+          await this.disconnectServer(name);
+          existing?.removeAllListeners?.();
+          this.connections.delete(name); // Clean up the connection
+          logger.info(`Removed server '${name}'`);
+        });
+
+        const modifiedPromises = changes.modified.map(async (name) => {
+          const serverConfig = newConfig.mcpServers[name];
+          const connection = this.connections.get(name);
+          if (Boolean(serverConfig.disabled) !== Boolean(connection?.disabled)) {
+            if (serverConfig.disabled) {
+              await this.stopServer(name, true);
+              logger.info(`Server '${name}' disabled`);
+            } else {
+              await this.startServer(name);
+              logger.info(`Server '${name}' enabled`);
+            }
+          } else {
+            // Recreate connection so transportType, devWatcher, and displayName reflect new config
+            await this.disconnectServer(name);
+            connection?.removeAllListeners?.();
+            this.connections.delete(name);
+            await this.connectServer(name, serverConfig);
+            logger.info(`Updated server '${name}'`);
+          }
+        });
+        await Promise.allSettled([
+          ...addPromises,
+          ...removePromises,
+          ...modifiedPromises,
+        ]);
+        this.emit("importantConfigChangeHandled", changes);
+      } catch (error) {
+        logger.error(
+          error.code || "CONFIG_UPDATE_ERROR",
+          error.message || "Error updating configuration",
+          {
+            error: error.message,
+            changes,
+          },
+          false
+        );
+        this.emit("importantConfigChangeHandled", changes);
+      }
+    };
+    const next = this._configUpdateQueue.then(run, run);
+    this._configUpdateQueue = next.catch(() => {});
+    return next;
   }
 
   async connectServer(name, config) {
-    let connection = this.getConnection(name)
+    let connection = this.getConnection(name);
     if (!connection) {
       connection = new MCPConnection(name, config, this.marketplace, this.hubServerUrl);
+      this._attachConnectionListeners(connection);
       this.connections.set(name, connection);
     }
     await connection.connect(config);
@@ -262,7 +284,7 @@ export class MCPHub extends EventEmitter {
   }
 
   async cleanup() {
-    logger.info("Starting MCP Hub cleanup");
+    logger.debug("Starting MCP Hub cleanup");
 
     // Stop config file watching
     if (this.shouldWatchConfig) {
@@ -273,12 +295,15 @@ export class MCPHub extends EventEmitter {
     // Disconnect all servers
     await this.disconnectAll();
 
-    logger.info("MCP Hub cleanup completed");
+    logger.debug("MCP Hub cleanup completed");
   }
 
   async disconnectAll() {
     const serverNames = Array.from(this.connections.keys());
-    logger.info(`Disconnecting all servers in parallel`, {
+    if (serverNames.length === 0) {
+      return;
+    }
+    logger.debug(`Disconnecting all servers in parallel`, {
       count: serverNames.length,
     });
 
@@ -384,8 +409,9 @@ export class MCPHub extends EventEmitter {
       throw new ServerError("Server not found", { server: name });
     }
 
-    logger.info(`Refreshing capabilities for server '${name}'`);
+    logger.debug(`Refreshing capabilities for server '${name}'`);
     await connection.updateCapabilities();
+    this.emit("serversChanged", { server: name, action: "refresh" });
     return connection.getServerInfo();
   }
 
@@ -417,7 +443,8 @@ export class MCPHub extends EventEmitter {
         }
       })
     );
-    logger.debug("Refreshed all servers")
+    logger.debug("Refreshed all servers");
+    this.emit("serversChanged", { action: "refreshAll" });
 
     return results.map((result) =>
       result.status === "fulfilled" ? result.value : result.reason
