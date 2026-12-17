@@ -25,7 +25,7 @@ Returns current hub readiness, local auth capability, active workspace digest, c
   "workspace_digest": null,
   "state": "ready",
   "server_id": "mcp-hub-37373",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "activeClients": 1,
   "timestamp": "2026-12-17T00:00:00.000Z",
   "servers": [],
@@ -83,17 +83,18 @@ Lists all configured MCP servers along with connection status, capabilities (`to
 ### `POST /api/servers/info`
 
 Body: `{ "server_name": "github" }`  
+Query: `?includeDisabled=false` (optional — omits tools excluded by `enabled_tools` / `disabled_tools`; defaults to `true`)  
 Returns `{ "server": { ... }, "timestamp": "..." }`.
 
 ### `POST /api/servers/start`
 
 Body: `{ "server_name": "github" }`  
-Starts or reconnects the specified server and broadcasts a `servers_updated` SSE event.
+Starts or reconnects the specified server, records a session-scoped enabled override (preserved across unrelated config file reloads until disk changes or `POST /api/restart`), and broadcasts a `servers_updated` SSE event.
 
 ### `POST /api/servers/stop`
 
 Body: `{ "server_name": "github" }`  
-Query: `?disable=true` (optional — marks the server disabled for the current hub session)  
+Query: `?disable=true` (optional — marks the server disabled for the current hub session, preserved across unrelated config file reloads until disk changes or `POST /api/restart`)  
 Stops the specified server and broadcasts a `servers_updated` SSE event.
 
 ### `POST /api/servers/refresh`
@@ -160,7 +161,7 @@ Response: `{ "result": { "description": "...", "messages": [ ... ] }, "timestamp
 ### `POST /api/servers/authorize`
 
 Body: `{ "server_name": "remote-oauth-server" }`  
-Starts PKCE OAuth authorization for a remote server that is in `unauthorized` state and returns the authorization URL / browser launch status.
+Starts PKCE OAuth authorization for a remote server that is in `unauthorized` state and returns the authorization URL / browser launch status. If the server configures a custom loopback `oauth.redirectUri` on another port (e.g. `http://127.0.0.1:3118/callback`), a temporary `127.0.0.1`-only listener is started automatically for the sign-in flow.
 
 ### `GET /api/oauth/callback`
 
@@ -168,7 +169,7 @@ OAuth redirect receiver (exempt from the editor bearer header because it is invo
 
 ### `POST /api/oauth/manual_callback`
 
-Body: `{ "url": "http://127.0.0.1:37373/api/oauth/callback?code=...&state=...&server_name=..." }`  
+Body: `{ "url": "http://127.0.0.1:37373/api/oauth/callback?code=...&state=...&server_name=..." }` (or a configured custom `redirectUri` with `code` + `state` — `server_name` is resolved via constant-time `state` lookup when omitted)  
 Completes OAuth authorization from a manually pasted redirect URL (useful over SSH or remote sessions).
 
 ---
@@ -192,10 +193,15 @@ Response: `{ "server": { ... }, "timestamp": "..." }`
 
 ## Unified MCP Endpoint
 
-Protected by `<port>.mcp.header` (`Authorization: Bearer <mcp-token>`):
+Protected by `<port>.mcp.header` (`Authorization: Bearer <mcp-token>`). Exposed tools honor server-side `enabled_tools` / `disabled_tools` filtering on both `tools/list` and `tools/call`:
 
-- `GET /mcp` — Opens an MCP SSE session stream (`text/event-stream`).
-- `POST /messages?sessionId=<id>` — Delivers JSON-RPC MCP client messages for the active SSE session.
+- **Streamable HTTP (Recommended):**
+  - `POST /mcp` — Initialize a session (returns `Mcp-Session-Id`) or send JSON-RPC requests/notifications with `Mcp-Session-Id`.
+  - `GET /mcp` *(with `Mcp-Session-Id`)* — Opens the optional Streamable HTTP notification SSE stream for `listChanged` updates.
+  - `DELETE /mcp` *(with `Mcp-Session-Id`)* — Cleanly terminates the Streamable HTTP session.
+- **Legacy SSE (Backwards-Compatible):**
+  - `GET /mcp` *(without `Mcp-Session-Id`)* — Opens a legacy MCP SSE session stream (`text/event-stream`).
+  - `POST /messages?sessionId=<id>` — Delivers JSON-RPC MCP client messages for an active legacy SSE session.
 
 ---
 

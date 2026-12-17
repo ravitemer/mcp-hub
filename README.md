@@ -73,9 +73,9 @@ mcp-hub --port 37373 \
 
 ---
 
-## 🔐 Security & Local Authentication (`5.0.0`)
+## 🔐 Security & Local Authentication (`5.x`)
 
-`mcp-hub 5.0.0` enforces strict local access control by default:
+`mcp-hub 5.x` enforces strict local access control by default:
 
 - **Loopback-only binding**: Listens strictly on `127.0.0.1` and rejects non-loopback `Host` headers and browser `Origin` headers.
 - **Role-separated rotating tokens**: On every startup, `mcp-hub` writes two `0600` header files under `${XDG_STATE_HOME:-~/.local/state}/mcp-hub/auth/`:
@@ -209,6 +209,30 @@ MCP Hub supports JSON and JSON5 (comments & trailing commas) with both `mcpServe
 | `null` or `""` (in `env`) | Falls back to `process.env[KEY]` |
 
 **Global Environment (`MCP_HUB_ENV`)**: Pass a JSON object in `MCP_HUB_ENV` to inject shared variables (including `input:*` entries) into all managed servers; server-specific `env` values override `MCP_HUB_ENV`.
+
+### Server-Side Tool Filtering
+
+Limit large capability sets (e.g. GitHub, Jira, cloud CLIs) per server with `enabled_tools` (allowlist) and `disabled_tools` (denylist):
+
+- Both accept exact tool names or `*` / `?` glob patterns (e.g. `"issue_*"`, `"*_delete"`).
+- `disabled_tools` always overrides `enabled_tools` (so `enabled_tools: ["issue_*"]` + `disabled_tools: ["issue_delete"]` exposes all issue tools except delete).
+- Enforced server-side across both `/mcp` (`tools/list` and `tools/call`) and `POST /api/servers/tools`, while `GET /api/servers` keeps returning all tools by default (`?includeDisabled=false` to filter) so management UIs like `:MCPHub` can re-enable them.
+- Updating `enabled_tools` / `disabled_tools` reloads in-place without restarting the server process.
+
+### Static OAuth Client Credentials (`oauth`)
+
+For remote MCP servers that reject RFC 7591 Dynamic Client Registration (such as Slack or Figma) or require a pre-registered OAuth app / fixed callback URL, add an optional `oauth` block on the server entry:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `clientId` | `string` | Pre-registered OAuth client ID (skips Dynamic Client Registration) |
+| `clientSecret` | `string` | Optional OAuth client secret (automatically redacted from logs, never written to `oauth-storage.json`) |
+| `scopes` / `scope` | `string[] \| string` | Requested OAuth scopes |
+| `redirectUri` | `string` | Custom redirect URI; loopback URLs on another port (e.g. `http://127.0.0.1:3118/callback`) automatically start a short-lived `127.0.0.1`-only callback listener during sign-in |
+| `clientMetadataUrl` | `string` | HTTPS URL with non-root path for MCP `2025-11-25` Client ID Metadata Documents (SEP-991) |
+| `tokenEndpointAuthMethod` | `string` | Optional override (`"none"`, `"client_secret_basic"`, `"client_secret_post"`, `"private_key_jwt"`) |
+
+All string fields in `oauth` support `${ENV}` and `${cmd: ...}` placeholder substitution.
 
 ### Multiple Config Files
 
