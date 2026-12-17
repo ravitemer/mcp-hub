@@ -6,7 +6,7 @@ All local management routes are served on `http://127.0.0.1:<port>` and require 
 Authorization: Bearer <editor-token>
 ```
 
-Unified MCP transport endpoints (`GET /mcp` and `POST /messages`) use a **separate** client token written to `<port>.mcp.header`. Non-loopback `Host` headers and browser `Origin` headers are rejected with `403`.
+Unified MCP transport endpoints (`POST`/`GET`/`DELETE /mcp` for Streamable HTTP, plus legacy `GET /mcp` and `POST /messages` for SSE) use a **separate** client token written to `<port>.mcp.header`. Non-loopback `Host` headers and browser `Origin` headers are rejected with `403`.
 
 JSON request bodies are capped at `4mb`. While the hub is still initializing (`state === "starting"`), management endpoints other than `/api/health`, `/api/events`, and `/api/oauth/*` return `503 Service Unavailable` (`HUB_NOT_READY`).
 
@@ -74,7 +74,7 @@ Lists all active workspace hubs registered in the XDG workspace cache.
 
 ### `GET /api/servers`
 
-Lists all configured MCP servers along with connection status, capabilities (`tools`, `resources`, `resourceTemplates`, `prompts`), uptime, and error state.
+Lists all configured MCP servers along with connection status, capabilities (`tools`, `resources`, `resourceTemplates`, `prompts`), uptime, and error state. Pass `?includeDisabled=false` to omit tools excluded by `enabled_tools` / `disabled_tools` (defaults to `true` so management UIs can toggle disabled tools back on).
 
 ```json
 { "servers": [ ... ], "timestamp": "2026-12-17T00:00:00.000Z" }

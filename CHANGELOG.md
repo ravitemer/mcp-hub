@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.1.0] - 2026-12-17
+
+### Added
+
+- **Streamable HTTP Server Transport on `/mcp` (#126, #128)**: Upgraded `MCPServerEndpoint` to serve MCP Streamable HTTP (`POST /mcp`, `GET /mcp` with `Mcp-Session-Id`, `DELETE /mcp`) while preserving full backwards compatibility with legacy SSE (`GET /mcp` without session ID + `POST /messages`) under the same `local-auth-v1` client Bearer token and `Host`/`Origin` guards.
+- **Static OAuth Client Credentials & MCP `2025-11-25` OAuth Features (#145)**: Added per-server `oauth` config (`clientId`, `clientSecret`, `scopes`/`scope`, `redirectUri`, `clientMetadataUrl`, `tokenEndpointAuthMethod`) with `${}` / `${cmd:}` placeholder resolution, `invalidateCredentials()` auto-recovery for revoked/expired tokens, and a short-lived `127.0.0.1`-only custom loopback callback listener for fixed `redirectUri` allowlists (such as Slack and Figma) with full `Host`/`Origin`/CSP/constant-time `state` enforcement.
+- **Server-Side Tool Filtering (#142)**: Added `enabled_tools` (allowlist) and `disabled_tools` (denylist, overriding allowlist) with exact names and `*`/`?` glob patterns, enforced across both `/mcp` (`tools/list` and `tools/call`) and `/api/servers/tools`, with live in-place updates (no server restart required) and optional `?includeDisabled=false` on `GET /api/servers` and `POST /api/servers/info`.
+- **Full MCP Capability Pagination (#118)**: Added `nextCursor` pagination with cycle/page-cap guards across `tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list`.
+
+### Fixed
+
+- **Disabled Servers Never Execute `${cmd:}`**: Synced `this.disabled` inside `MCPConnection.connect(config)` before running `envResolver.resolveConfig()` so disabled servers never run command substitutions on reconnect or config reload.
+- **OAuth / DCR & HTML Error Diagnostics**: Stopped falling back to deprecated SSE on OAuth/DCR/`403` errors (preventing `SSE 405` from masking the real `403`/DCR failure), preserved the original Streamable HTTP error when legacy SSE returns `404`/`405`, and added actionable hints for HTML error pages and servers requiring pre-registered OAuth apps.
+- **CamelCase OAuth Secret Redaction**: Extended `logger.js` redaction to also mask camelCase secret keys (`clientSecret`, `accessToken`, `refreshToken`, `codeVerifier`) in structured log output.
+
 ## [5.0.0] - 2026-12-17
 
 ### Breaking Changes

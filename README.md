@@ -5,7 +5,7 @@
 
 [![npm version](https://badge.fury.io/js/mcp-hub.svg)](https://www.npmjs.com/package/mcp-hub)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D%2022-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
-[![MCP](https://img.shields.io/badge/MCP-2025--06--18-111827?style=flat-square)](https://modelcontextprotocol.io)
+[![MCP](https://img.shields.io/badge/MCP-2025--11--25-111827?style=flat-square)](https://modelcontextprotocol.io)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE.md)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](CONTRIBUTING.md)
 [![Sponsor](https://img.shields.io/badge/Sponsor-GitHub-EA4AAA?style=flat-square&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ravitemer)
@@ -27,13 +27,13 @@ MCP Hub runs a single local coordinator (`127.0.0.1`) that manages multiple loca
 
 | Category | Feature | Support | Notes |
 |----------|---------|---------|-------|
-| **MCP Transports** | Streamable HTTP | ✅ | Primary transport for remote MCP servers |
-| | SSE | ✅ | Automatic fallback transport for remote servers + direct client `/mcp` |
+| **MCP Transports** | Streamable HTTP | ✅ | Primary transport for both remote MCP servers and the unified `/mcp` endpoint (`POST`/`GET`/`DELETE`) |
+| | SSE | ✅ | Backwards-compatible fallback for legacy remote servers and legacy `/mcp` + `/messages` clients |
 | | STDIO | ✅ | Local MCP servers + external client bridge (`mcp-hub --stdio`) |
 | **Authentication** | Paired Local Auth (`local-auth-v1`) | ✅ | Loopback-only (`127.0.0.1`) with role-separated `0600` bearer tokens |
-| | OAuth 2.0 + PKCE | ✅ | Browser & manual callback flow with `0600` token storage |
+| | OAuth 2.1 + PKCE | ✅ | Dynamic registration, static `clientId`/`clientSecret`, `clientMetadataUrl`, custom loopback callbacks, `0600` storage |
 | | Custom Headers | ✅ | API keys and bearer tokens with `${}` / `${cmd:}` expansion |
-| **Capabilities** | Tools, Resources, Templates, Prompts | ✅ | Full support with real-time `listChanged` propagation |
+| **Capabilities** | Tools, Resources, Templates, Prompts | ✅ | Full `nextCursor` pagination, server-side `enabled_tools`/`disabled_tools` globs, and live `listChanged` propagation |
 | | Roots, Sampling, Completion | ❌ | Not yet supported |
 | **Configuration** | Universal `${}` & `${cmd:}` | ✅ | Environment, command substitution, and multi-pass variable resolution |
 | | VS Code & JSON5 | ✅ | `servers` & `mcpServers` keys, `${env:}`, `${input:}`, predefined vars, comments |
@@ -53,10 +53,10 @@ MCP Hub runs a single local coordinator (`127.0.0.1`) that manages multiple loca
 ### Install
 
 ```bash
-npm install -g mcp-hub@5.0.0
+npm install -g mcp-hub@5.1.0
 ```
 
-> Match the `mcp-hub` major release to [`mcphub.nvim`](https://github.com/ravitemer/mcphub.nvim): **`mcp-hub@5.0.0`** pairs with **`mcphub.nvim` `7.0.0`**.
+> Match the `mcp-hub` release to [`mcphub.nvim`](https://github.com/ravitemer/mcphub.nvim): **`mcp-hub@5.1.0`** pairs with **`mcphub.nvim` `7.1.0`**.
 
 ### Run
 
@@ -80,7 +80,7 @@ mcp-hub --port 37373 \
 - **Loopback-only binding**: Listens strictly on `127.0.0.1` and rejects non-loopback `Host` headers and browser `Origin` headers.
 - **Role-separated rotating tokens**: On every startup, `mcp-hub` writes two `0600` header files under `${XDG_STATE_HOME:-~/.local/state}/mcp-hub/auth/`:
   - `<port>.header` — Management API (`/api/*`) credential for editors such as `mcphub.nvim`
-  - `<port>.mcp.header` — MCP client credential for `GET /mcp`, `POST /messages`, and `mcp-hub --stdio`
+  - `<port>.mcp.header` — MCP client credential for `/mcp` (`POST`/`GET`/`DELETE`), legacy `POST /messages`, and `mcp-hub --stdio`
 - **Workspace integrity pinning**: When started with `MCP_HUB_WORKSPACE_SHA256`, the hub verifies the raw SHA-256 digest of the project config file before loading or reloading it.
 - **Automatic secret redaction**: Authorization headers, tokens, passwords, and basic-auth URLs are redacted from logs (`0600` permissions) and SSE log broadcasts.
 
@@ -110,21 +110,23 @@ Connect Claude Desktop, Cursor, VS Code, or any stdio-compatible MCP client to a
 - Run under the same user account and `XDG_STATE_HOME` as the hub. If your client cannot find `mcp-hub` on `PATH`, pass the absolute executable path (or run `:MCPHubClientConfig` inside Neovim).
 - Reconnect the client after a hub restart; interrupted calls are not automatically replayed.
 
-### Direct SSE & Remote VM Access
+### Direct Streamable HTTP / SSE & Remote VM Access
 
-For a hub running on a remote VM (or clients like VS Code / Cursor without a local `mcp-hub` install), keep `mcp-hub` bound to `127.0.0.1` behind an authenticating HTTPS reverse proxy (e.g. Caddy or Nginx) that:
+The `/mcp` endpoint natively speaks **MCP Streamable HTTP** (`POST`/`GET`/`DELETE /mcp` with `Mcp-Session-Id`) and remains backwards-compatible with legacy **SSE** (`GET /mcp` + `POST /messages`).
 
-- Authenticates remote clients and forwards only `GET /mcp` and `POST /messages` (and optionally `/api/*` with a separate editor token)
+For a hub running on a remote VM (or clients like Codex CLI, VS Code, or Cursor without a local `mcp-hub` install), keep `mcp-hub` bound to `127.0.0.1` behind an authenticating HTTPS reverse proxy (e.g. Caddy or Nginx) that:
+
+- Authenticates remote clients and forwards `/mcp` (`POST`, `GET`, `DELETE`) and legacy `POST /messages` (and optionally `/api/*` with a separate editor token)
 - Substitutes the host's current `<port>.mcp.header` (or `<port>.header` for `/api/*`)
 - Sets upstream `Host: 127.0.0.1:<port>`, preserves query strings, disables response buffering for SSE, rejects untrusted `Origin` headers, and omits credentials from logs
 
-**Direct SSE client snippet** (clients supporting custom headers):
+**Direct Streamable HTTP client snippet** (clients supporting custom headers; legacy SSE clients can set `"type": "sse"` on the same `/mcp` URL):
 
 ```json
 {
   "mcpServers": {
     "Hub": {
-      "type": "sse",
+      "type": "streamable-http",
       "url": "https://hub.example/mcp",
       "headers": {
         "Authorization": "Bearer <gateway-client-token>"
@@ -140,20 +142,20 @@ For a hub running on a remote VM (or clients like VS Code / Cursor without a loc
 mcp-hub --stdio --server-url https://hub.example --auth-file /absolute/path/client.header
 ```
 
-Where `client.header` is a user-owned `0600` single-line file containing `Authorization: Bearer <gateway-client-token>`. *(Note: the direct `/mcp` endpoint currently speaks MCP SSE, not Streamable HTTP.)*
+Where `client.header` is a user-owned `0600` single-line file containing `Authorization: Bearer <gateway-client-token>`.
 
 ---
 
 ## ⚙️ Configuration
 
-MCP Hub supports JSON and JSON5 (comments & trailing commas) with both `mcpServers` and VS Code's `servers` key. **Every string field** (`command`, `args`, `env`, `cwd`, `url`, `headers`) supports universal `${}` placeholders.
+MCP Hub supports JSON and JSON5 (comments & trailing commas) with both `mcpServers` and VS Code's `servers` key. **Every string field** (`command`, `args`, `env`, `cwd`, `url`, `headers`, `oauth`) supports universal `${}` placeholders.
 
 ### Example `servers.json`
 
 ```json5
 {
   "mcpServers": {
-    // Local STDIO server with command substitution, env vars, and dev hot-reload
+    // Local STDIO server with command substitution, env vars, tool filtering, and dev hot-reload
     "local-server": {
       "command": "${MCP_BINARY_PATH}/server",
       "args": ["--token", "${API_TOKEN}", "--workspace", "${workspaceFolder}"],
@@ -162,6 +164,8 @@ MCP Hub supports JSON and JSON5 (comments & trailing commas) with both `mcpServe
         "FALLBACK_FROM_HOST_ENV": null
       },
       "cwd": "${workspaceFolder}",
+      "enabled_tools": ["read_*", "search_*"],
+      "disabled_tools": ["*_unsafe"],
       "dev": {
         "enabled": true,
         "cwd": "/absolute/path/to/server",
@@ -169,11 +173,22 @@ MCP Hub supports JSON and JSON5 (comments & trailing commas) with both `mcpServe
       }
     },
 
-    // Remote Streamable-HTTP / SSE server (supports headers or OAuth 2.0 + PKCE)
+    // Remote Streamable-HTTP / SSE server with headers
     "github": {
       "url": "https://api.githubcopilot.com/mcp/",
       "headers": {
         "Authorization": "Bearer ${env:GITHUB_PERSONAL_ACCESS_TOKEN}"
+      }
+    },
+
+    // Remote OAuth server without Dynamic Client Registration (e.g. Slack, Figma)
+    "slack": {
+      "url": "https://mcp.slack.com/mcp",
+      "oauth": {
+        "clientId": "${SLACK_CLIENT_ID}",
+        "clientSecret": "${SLACK_CLIENT_SECRET}",
+        "scopes": ["channels:read"],
+        "redirectUri": "http://127.0.0.1:3118/callback"
       }
     }
   }
