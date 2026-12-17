@@ -41,6 +41,9 @@ export class MCPHub extends EventEmitter {
   }
   async initialize(isRestarting) {
     try {
+      if (isRestarting) {
+        this.configManager.clearSessionDisabledOverrides?.();
+      }
       await this.configManager.loadConfig();
 
       if (this.shouldWatchConfig && !isRestarting) {
@@ -129,7 +132,7 @@ export class MCPHub extends EventEmitter {
     });
   }
 
-  async startServer(name) {
+  async startServer(name, { fromConfigReload = false } = {}) {
     const config = this.configManager.getConfig();
     const serverConfig = config.mcpServers?.[name];
     if (!serverConfig) {
@@ -141,10 +144,14 @@ export class MCPHub extends EventEmitter {
       throw new ServerError("Server connection not found", { server: name });
     }
 
-    // If server was disabled, update config
-    if (serverConfig.disabled) {
-      serverConfig.disabled = false;
-      await this.configManager.updateConfig(config);
+    // Record session-scoped enable when triggered directly via API (e.g. read-only project server)
+    if (!fromConfigReload) {
+      if (typeof this.configManager.setSessionDisabled === "function") {
+        this.configManager.setSessionDisabled(name, false);
+      } else if (serverConfig.disabled) {
+        serverConfig.disabled = false;
+        await this.configManager.updateConfig(config);
+      }
     }
     connection.config = serverConfig;
     const info = await connection.start();
@@ -152,17 +159,21 @@ export class MCPHub extends EventEmitter {
     return info;
   }
 
-  async stopServer(name, disable = false) {
+  async stopServer(name, disable = false, { fromConfigReload = false } = {}) {
     const config = this.configManager.getConfig();
     const serverConfig = config.mcpServers?.[name];
     if (!serverConfig) {
       throw new ServerError("Server not found", { server: name });
     }
 
-    // If disabling, update config
-    if (disable) {
-      serverConfig.disabled = true;
-      await this.configManager.updateConfig(config);
+    // Record session-scoped disable when triggered directly via API (e.g. read-only project server)
+    if (disable && !fromConfigReload) {
+      if (typeof this.configManager.setSessionDisabled === "function") {
+        this.configManager.setSessionDisabled(name, true);
+      } else {
+        serverConfig.disabled = true;
+        await this.configManager.updateConfig(config);
+      }
     }
 
     const connection = this.connections.get(name);
@@ -220,10 +231,10 @@ export class MCPHub extends EventEmitter {
             logger.info(`Updated tool filters for server '${name}'`);
           } else if (Boolean(serverConfig.disabled) !== Boolean(connection?.disabled)) {
             if (serverConfig.disabled) {
-              await this.stopServer(name, true);
+              await this.stopServer(name, true, { fromConfigReload: true });
               logger.info(`Server '${name}' disabled`);
             } else {
-              await this.startServer(name);
+              await this.startServer(name, { fromConfigReload: true });
               logger.info(`Server '${name}' enabled`);
             }
           } else {

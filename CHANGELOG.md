@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Session-Scoped Project Server Toggles Preserved Across Global Reloads**: Tracked session-level `disabled` overrides in `ConfigManager` so toggling a global server (reloading `servers.json`) no longer wakes up or resets session-toggled read-only project servers, while explicit disk edits and full hub restarts (`POST /api/restart`) still restore on-disk state.
 - **Disabled Servers Never Execute `${cmd:}`**: Synced `this.disabled` inside `MCPConnection.connect(config)` before running `envResolver.resolveConfig()` so disabled servers never run command substitutions on reconnect or config reload.
 - **OAuth / DCR & HTML Error Diagnostics**: Stopped falling back to deprecated SSE on OAuth/DCR/`403` errors (preventing `SSE 405` from masking the real `403`/DCR failure), preserved the original Streamable HTTP error when legacy SSE returns `404`/`405`, and added actionable hints for HTML error pages and servers requiring pre-registered OAuth apps.
 - **CamelCase OAuth Secret Redaction**: Extended `logger.js` redaction to also mask camelCase secret keys (`clientSecret`, `accessToken`, `refreshToken`, `codeVerifier`) in structured log output.

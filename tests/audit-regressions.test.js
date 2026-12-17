@@ -242,4 +242,79 @@ describe("Deep audit security & stability regressions", () => {
       }
     });
   });
+
+  describe("ConfigManager session-scoped disable overrides across global reloads", () => {
+    it("preserves session-disabled and session-enabled project servers when global config changes", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "mcphub-session-override-"));
+      try {
+        const globalCfg = join(dir, "global.json");
+        const projectCfg = join(dir, "project.json");
+        writeFileSync(
+          globalCfg,
+          JSON.stringify({
+            mcpServers: {
+              globalOne: { command: "echo", args: ["g1"], disabled: false },
+            },
+          })
+        );
+        writeFileSync(
+          projectCfg,
+          JSON.stringify({
+            mcpServers: {
+              projOne: { command: "echo", args: ["p1"] },
+              projTwo: { command: "echo", args: ["p2"], disabled: true },
+              projThree: { command: "echo", args: ["p3"] },
+            },
+          })
+        );
+
+        const mgr = new ConfigManager([globalCfg, projectCfg]);
+        await mgr.loadConfig();
+
+        // Session-disable projOne (disk=false) and session-enable projTwo (disk=true)
+        mgr.setSessionDisabled("projOne", true);
+        mgr.setSessionDisabled("projTwo", false);
+        expect(mgr.getConfig().mcpServers.projOne.disabled).toBe(true);
+        expect(mgr.getConfig().mcpServers.projTwo.disabled).toBe(false);
+
+        // User toggles globalOne on disk -> triggers reload of [globalCfg, projectCfg]
+        writeFileSync(
+          globalCfg,
+          JSON.stringify({
+            mcpServers: {
+              globalOne: { command: "echo", args: ["g1"], disabled: true },
+            },
+          })
+        );
+        const reload1 = await mgr.loadConfig();
+        expect(reload1.changes.modified).toEqual(["globalOne"]);
+        expect(reload1.config.mcpServers.projOne.disabled).toBe(true);
+        expect(reload1.config.mcpServers.projTwo.disabled).toBe(false);
+        expect(Boolean(reload1.config.mcpServers.projThree.disabled)).toBe(false);
+
+        // Re-enabling projOne back to match disk (false vs undefined) must not create a false diff on next reload
+        mgr.setSessionDisabled("projOne", false);
+        writeFileSync(
+          globalCfg,
+          JSON.stringify({
+            mcpServers: {
+              globalOne: { command: "echo", args: ["g1"], disabled: false },
+            },
+          })
+        );
+        const reload2 = await mgr.loadConfig();
+        expect(reload2.changes.modified).toEqual(["globalOne"]);
+        expect(Boolean(reload2.config.mcpServers.projOne.disabled)).toBe(false);
+        expect(reload2.config.mcpServers.projTwo.disabled).toBe(false);
+
+        // Clearing overrides on explicit hub restart restores clean on-disk state
+        mgr.clearSessionDisabledOverrides();
+        const reload3 = await mgr.loadConfig();
+        expect(reload3.changes.modified).toEqual(["projTwo"]);
+        expect(reload3.config.mcpServers.projTwo.disabled).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
 });

@@ -16,6 +16,7 @@ export class ConfigManager extends EventEmitter {
   ];
   #previousConfig = null;
   #watcher = null;
+  #sessionDisabledOverrides = new Map();
 
   /**
    * Detect if config uses VS Code format (has "servers" key)
@@ -88,6 +89,9 @@ export class ConfigManager extends EventEmitter {
       } else {
         // Check each key field for changes
         const modifiedFields = this.#KEY_FIELDS.filter(field => {
+          if (field === 'disabled') {
+            return Boolean(oldServers[name].disabled) !== Boolean(newConfig.disabled);
+          }
           if (!Object.hasOwn(oldServers[name], field) && !Object.hasOwn(newConfig, field)) {
             return false;
           }
@@ -128,6 +132,35 @@ export class ConfigManager extends EventEmitter {
     });
 
     return changes;
+  }
+
+  setSessionDisabled(serverName, disabled) {
+    if (!this.config?.mcpServers?.[serverName]) {
+      return;
+    }
+    const nextDisabled = Boolean(disabled);
+    const existing = this.#sessionDisabledOverrides.get(serverName);
+    const diskDisabled = existing
+      ? existing.diskDisabled
+      : Boolean(this.config.mcpServers[serverName].disabled);
+
+    if (nextDisabled === diskDisabled) {
+      this.#sessionDisabledOverrides.delete(serverName);
+    } else {
+      this.#sessionDisabledOverrides.set(serverName, {
+        disabled: nextDisabled,
+        diskDisabled,
+      });
+    }
+
+    this.config.mcpServers[serverName].disabled = nextDisabled;
+    if (this.#previousConfig?.mcpServers?.[serverName]) {
+      this.#previousConfig.mcpServers[serverName].disabled = nextDisabled;
+    }
+  }
+
+  clearSessionDisabledOverrides() {
+    this.#sessionDisabledOverrides.clear();
   }
 
   async updateConfig(newConfigOrPath) {
@@ -421,6 +454,22 @@ export class ConfigManager extends EventEmitter {
           this.#validateDevConfig(name, server.dev);
         }
       }
+      // Preserve session-scoped start/stop overrides across unrelated config reloads
+      // (e.g. toggling a global server while a read-only project server was stopped for this session).
+      for (const [name, override] of this.#sessionDisabledOverrides.entries()) {
+        const server = newConfig.mcpServers[name];
+        if (!server) {
+          this.#sessionDisabledOverrides.delete(name);
+          continue;
+        }
+        if (Boolean(server.disabled) === override.diskDisabled) {
+          server.disabled = override.disabled;
+        } else {
+          // On-disk disabled value explicitly changed; let disk win and drop the session override.
+          this.#sessionDisabledOverrides.delete(name);
+        }
+      }
+
       // Calculate changes from previous config
       const changes = this.#diffConfigs(this.#previousConfig?.mcpServers, newConfig.mcpServers);
 
