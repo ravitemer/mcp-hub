@@ -21,12 +21,12 @@
 
         mcp-hub = pkgs.buildNpmPackage {
           pname = "mcp-hub";
-          version = "5.0.0";
+          version = "5.1.0";
           src = self;
           inherit nodejs;
 
           nativeBuildInputs = [nodejs];
-          npmDepsHash = "sha256-3ysQDhYfnRhb52aVDFyMG89XJMpV7ED5apd9RN4fdrg=";
+          npmDepsHash = "sha256-8LTgnKKgEQWUhYjOp8lUxY973z/oPTar2BpURxE+1vA=";
         };
       in {
         packages = {
