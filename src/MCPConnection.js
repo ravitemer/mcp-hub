@@ -141,6 +141,9 @@ export class MCPConnection extends EventEmitter {
     try {
       if (config) {
         this.config = config
+        if (config.disabled !== undefined) {
+          this.disabled = Boolean(config.disabled)
+        }
       }
       if (this.config?.name) {
         this.displayName = this.config.name

@@ -168,6 +168,38 @@ describe("Deep audit security & stability regressions", () => {
         resolver.resolveConfig({ url: "https://${toString}.example" }, ["url"])
       ).rejects.toThrow("Variable 'toString' not found");
     });
+
+    it("does not execute ${cmd:} placeholders when a server is disabled on startup or config reload", async () => {
+      const markerDir = mkdtempSync(join(tmpdir(), "mcphub-disabled-cmd-"));
+      const markerFile = join(markerDir, "ran");
+      const cmdPlaceholder = `\${cmd: node -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, '1')"}`;
+      try {
+        const disabledCfg = {
+          type: "sse",
+          disabled: true,
+          url: "https://example.com/mcp",
+          headers: { Authorization: `Bearer ${cmdPlaceholder}` },
+        };
+        const conn = new MCPConnection("disabled-srv", disabledCfg);
+        await conn.connect();
+        expect(conn.status).toBe("disabled");
+
+        // Also test transitioning to disabled via connect(newConfig)
+        const conn2 = new MCPConnection("reloaded-srv", {
+          type: "sse",
+          disabled: false,
+          url: "https://example.com/mcp",
+        });
+        await conn2.connect(disabledCfg);
+        expect(conn2.disabled).toBe(true);
+        expect(conn2.status).toBe("disabled");
+
+        const { existsSync } = await import("node:fs");
+        expect(existsSync(markerFile)).toBe(false);
+      } finally {
+        rmSync(markerDir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("ConfigManager prototype-pollution, non-object & legacy empty-array guards", () => {
