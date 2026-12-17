@@ -56,7 +56,7 @@ MCP Hub runs a single local coordinator (`127.0.0.1`) that manages multiple loca
 npm install -g mcp-hub@5.1.0
 ```
 
-> Match the `mcp-hub` release to [`mcphub.nvim`](https://github.com/ravitemer/mcphub.nvim): **`mcp-hub@5.1.0`** pairs with **`mcphub.nvim` `7.1.0`**.
+> Match the `mcp-hub` release to [`mcphub.nvim`](https://github.com/ravitemer/mcphub.nvim): **`mcp-hub@5.1.0`** pairs with **`mcphub.nvim` `7.1.0+`** (including `7.2.0`).
 
 ### Run
 
