@@ -52,9 +52,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          EXPECTED_VERSION="$(node -p "require('./package.json').version" | tr -d '\r')"
           OUT="$(node dist/cli.js --check-local-access --version | tr -d '\r')"
           echo "CLI probe output: $OUT"
-          test "$OUT" = "local-auth-v1 5.0.0"
+          test "$OUT" = "local-auth-v1 $EXPECTED_VERSION"
 
           TGZ="$(npm pack --ignore-scripts --silent | tr -d '\r')"
           echo "Packed tarball: $TGZ"
@@ -132,11 +133,12 @@ jobs:
             });
             if (rBadOrigin.status !== 403) throw new Error(`Expected 403 bad origin, got ${rBadOrigin.status}`);
 
-            // Authenticated editor -> 200 with version 5.0.0 & local_auth: 1
+            // Authenticated editor -> 200 with package.json version & local_auth: 1
+            const expectedVersion = JSON.parse(readFileSync("package.json", "utf8")).version;
             const rOk = await fetch(`${base}/api/health`, { headers: { Authorization: editorAuth } });
             if (rOk.status !== 200) throw new Error(`Expected 200 editor health, got ${rOk.status}`);
             const body = await rOk.json();
-            if (body.version !== "5.0.0" || body.local_auth !== 1) {
+            if (body.version !== expectedVersion || body.local_auth !== 1) {
               throw new Error(`Unexpected health payload: ${JSON.stringify(body)}`);
             }
             console.log(`PASS loopback auth smoke test on ${process.platform} (${process.version})`);
@@ -183,10 +185,11 @@ jobs:
             NEEDS_UPDATE=0
           fi
 
+          EXPECTED_VERSION="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' package.json | head -n1)"
           nix build
           OUT="$(./result/bin/mcp-hub --check-local-access --version)"
           echo "Nix-built CLI output: $OUT"
-          test "$OUT" = "local-auth-v1 5.0.0"
+          test "$OUT" = "local-auth-v1 $EXPECTED_VERSION"
 
           if [ "$NEEDS_UPDATE" = "1" ]; then
             echo "nix build succeeded with computed hash $COMPUTED — please commit that hash to flake.nix."
