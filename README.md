@@ -14,6 +14,9 @@
 
 </div>
 
+<!-- corporate-feature:start -->
+<!-- corporate-feature:end -->
+
 ---
 
 MCP Hub runs a single local coordinator (`127.0.0.1`) that manages multiple local (`stdio`) and remote (`streamable-http` / `sse`) MCP servers and exposes two strictly separated, authenticated interfaces:
@@ -304,6 +307,8 @@ npm run build     # Bundle standalone dist/cli.js
 ## 💜 Sponsors
 
 MCP Hub is free and open source. If you find it useful, consider [sponsoring on GitHub](https://github.com/sponsors/ravitemer).
+
+[Monthly sponsorships for teams](https://ravitemer.github.io/mcphub.nvim/sponsor.html)
 
 <p align="center">
   <a href="https://github.com/protivinsky"><img src="https://github.com/protivinsky.png" width="44px" alt="Tomas Protivinsky" /></a>
