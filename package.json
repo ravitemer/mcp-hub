@@ -47,7 +47,7 @@
     "@eslint/js": "^9.31.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@vitest/coverage-v8": "^5.1.2",
-    "chokidar": "^4.0.3",
+    "chokidar": "^6.0.1",
     "esbuild": "^0.28.2",
     "eslint": "^9.31.0",
     "express": "^4.22.3",
