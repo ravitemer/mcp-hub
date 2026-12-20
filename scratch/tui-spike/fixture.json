@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "everything": { "command": "node", "args": ["SPIKE_DIR/echo-server.mjs"] },
+    "broken": { "command": "node", "args": ["-e", "console.error('boom: missing API key'); process.exit(3)"] },
+    "off": { "command": "node", "args": ["SPIKE_DIR/echo-server.mjs"], "disabled": true }
+  }
+}

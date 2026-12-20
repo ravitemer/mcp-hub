@@ -1,0 +1,1 @@
+{"name":"tui-spike","private":true,"type":"module","dependencies":{"esbuild":"^0.28.2","ink":"^8.0.0","ink-testing-library":"^4.0.0","react":"^19.3.1"}}
